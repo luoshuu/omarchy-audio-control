@@ -65,7 +65,7 @@ Item {
   readonly property bool opened: window.visible
   readonly property bool sceneWritePending: sceneController.writing
   readonly property bool sceneStatusIsError: toast.kind === "scene" && toast.error
-  readonly property bool profilesLoaded: serviceReady && service.snapshot.catalogReady === true
+  readonly property bool profilesLoaded: serviceReady && !!service && !!service.snapshot && service.snapshot.catalogReady === true
   readonly property bool bluetoothAutoSwitch: policy.settings["bluetooth.autoswitch-to-headset-profile"] === true
   readonly property string bluetoothProfilePreference: policy.settings["bluetooth.profile-preference"] || "quality"
   readonly property var audioScenes: service ? service.scenes : []
@@ -74,19 +74,19 @@ Item {
   readonly property bool canWriteSettings: !!service && service.settingsWritable && !audioControlWritePending
   readonly property var managedDevices: rulesStore.managedDevices
   readonly property var pipewireNodes: service ? service.pipewireNodes : (Pipewire.nodes ? Pipewire.nodes.values : [])
-  readonly property var svcOutputs: serviceReady ? service.outputs : null
+  readonly property var svcOutputs: serviceReady && service ? service.outputs : null
   readonly property var outputDevice: Model.outputVolumeNode(
     pipewireNodes, Model.outputDefaultNode(pipewireNodes, Pipewire.defaultAudioSink, svcOutputs), svcOutputs)
   readonly property var inputDevice: {
     let raw = Pipewire.defaultAudioSource
-    return Model.usableInputNode(raw, serviceReady ? service.inputLoopbacks : null, svcOutputs) && mutableAudioNode(raw) ? raw : null
+    return Model.usableInputNode(raw, serviceReady && service ? service.inputLoopbacks : null, svcOutputs) && mutableAudioNode(raw) ? raw : null
   }
   readonly property var outputBal: balanceFor(outputDevice)
   readonly property var inputBal: balanceFor(inputDevice)
   readonly property bool diagActive: diagnostics.speakerTesting || diagnostics.recovering
   readonly property bool coreBusy: sceneController.busy || profileSetPending || portSetPending || microphoneTest.busy
   readonly property bool routingMutation: rulesStore.busy || diagActive
-  readonly property bool graphMutationBusy: !serviceReady || service.transactionBusy || coreBusy || policy.busy || pcm.busy
+  readonly property bool graphMutationBusy: !serviceReady || !service || service.transactionBusy || coreBusy || policy.busy || pcm.busy
   readonly property bool audioMutationBusy: graphMutationBusy || diagActive
   readonly property bool sceneMutationBusy: audioMutationBusy || sceneWritePending
   readonly property bool policyMutationBlocked: coreBusy || diagActive
@@ -507,7 +507,7 @@ Item {
   Item {
     id: policy
     readonly property var settings: root.service ? root.service.policies : ({})
-    readonly property bool loaded: root.serviceReady && root.service.snapshot.graphReady === true
+    readonly property bool loaded: root.serviceReady && !!root.service && !!root.service.snapshot && root.service.snapshot.graphReady === true
     property string error: ""
     property string pendingKey: ""
     readonly property bool writing: pendingKey !== ""

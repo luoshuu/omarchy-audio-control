@@ -24,7 +24,7 @@ Item {
   property bool destroying: false
   property string snapshotRevision: ""
   readonly property bool serviceReady: !!service && service.ready
-  readonly property var serviceDiagnostics: serviceReady && service.snapshot.diagnostics ? service.snapshot.diagnostics : ({})
+  readonly property var serviceDiagnostics: serviceReady && service && service.snapshot && service.snapshot.diagnostics ? service.snapshot.diagnostics : ({})
   readonly property bool refreshing: refreshPending || serviceDiagnostics.refreshing === true
   readonly property bool speakerTesting: speakerProc.running || speakerStopping
   readonly property bool recovering: recoveryProc.running || recoveryPending
