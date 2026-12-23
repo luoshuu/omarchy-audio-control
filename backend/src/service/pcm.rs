@@ -1,10 +1,9 @@
 //! Persist and apply exact per-node PCM rules in WirePlumber.
-use super::{Busy, Service};
+use super::Service;
 use crate::files::{self, FileLock};
 use crate::native::{self, Graph, Handle, Identity, Node};
 use crate::pcm::{self, Mode};
-use crate::protocol::{Failure, Request, Result};
-use serde::Deserialize;
+use crate::protocol::{Failure, OptExt, Request, ResExt, Result, fail, unknown};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -31,62 +30,16 @@ fn render(config: &Configuration) -> Value {
         .iter()
         .map(|(name, mode)| {
             json!({
-                "matches": [{"node.name":name}],
-                "actions": {"update-props": {
-                    "audio.rate": mode.rate,
-                    "audio.format": mode.format.pipewire(),
-                }},
+                "matches": [{"node.name": name}],
+                "actions": {"update-props": {"audio.rate": mode.rate, "audio.format": mode.format.pipewire()}},
             })
         })
         .collect();
-    let mut rendered = json!({MARKER: 1, RULES_KEY: rules});
+    let mut out = json!({MARKER: 1, RULES_KEY: rules});
     if !config.pending_resets.is_empty() {
-        rendered[PENDING_RESETS] = json!(config.pending_resets);
+        out[PENDING_RESETS] = json!(config.pending_resets);
     }
-    rendered
-}
-
-fn read(path: &Path) -> Result<Configuration> {
-    let value = match files::read_json_file(path, FILE_LIMIT)? {
-        files::JsonFile::Missing => return Ok(Configuration::default()),
-        files::JsonFile::Empty => return Err(invalid_rules()),
-        files::JsonFile::Value(value) => value,
-    };
-    let mut config = Configuration::default();
-    let entries = value[RULES_KEY].as_array().ok_or_else(invalid_rules)?;
-    if entries.len() > 64 {
-        return Err(invalid_rules());
-    }
-    for entry in entries {
-        let name = entry["matches"][0]["node.name"]
-            .as_str()
-            .filter(|name| pcm::valid_name(name))
-            .ok_or_else(invalid_rules)?;
-        let props = &entry["actions"]["update-props"];
-        let mode: Mode = serde_json::from_value(json!({
-            "rate": props["audio.rate"], "format": props["audio.format"],
-        }))
-        .map_err(|_| invalid_rules())?;
-        if !mode.valid() || config.overrides.insert(name.into(), mode).is_some() {
-            return Err(invalid_rules());
-        }
-    }
-    if let Some(pending) = value.get(PENDING_RESETS) {
-        config.pending_resets =
-            serde_json::from_value(pending.clone()).map_err(|_| invalid_rules())?;
-        if config.pending_resets.len() > 64
-            || config
-                .pending_resets
-                .iter()
-                .any(|name| !pcm::valid_name(name) || config.overrides.contains_key(name))
-        {
-            return Err(invalid_rules());
-        }
-    }
-    if render(&config) != value {
-        return Err(invalid_rules());
-    }
-    Ok(config)
+    out
 }
 
 fn invalid_rules() -> Failure {
@@ -95,9 +48,52 @@ fn invalid_rules() -> Failure {
         "The PCM configuration contains rules this mixer does not manage",
     )
 }
+fn with_pcm_lock<T>(path: &Path, work: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    let path = files::resolve_parent(path)?;
+    let _lock = FileLock::acquire(&files::runtime_directory()?.join("omarchy-audio-pcm.lock"))?;
+    work(&path)
+}
 
-fn pcm_lock() -> Result<FileLock> {
-    FileLock::acquire(&files::runtime_directory()?.join("omarchy-audio-pcm.lock"))
+fn read(path: &Path) -> Result<Configuration> {
+    let value = match files::read_json_file(path, FILE_LIMIT)? {
+        files::JsonFile::Missing => return Ok(Configuration::default()),
+        files::JsonFile::Empty => return Err(invalid_rules()),
+        files::JsonFile::Value(v) => v,
+    };
+    let mut cfg = Configuration::default();
+    let entries = value[RULES_KEY].as_array().ok_or_else(invalid_rules)?;
+    if entries.len() > 64 {
+        return Err(invalid_rules());
+    }
+    for e in entries {
+        let name = e["matches"][0]["node.name"]
+            .as_str()
+            .filter(|n| pcm::valid_name(n))
+            .ok_or_else(invalid_rules)?;
+        let p = &e["actions"]["update-props"];
+        let mode: Mode =
+            serde_json::from_value(json!({"rate": p["audio.rate"], "format": p["audio.format"]}))
+                .map_err(|_| invalid_rules())?;
+        if !mode.valid() || cfg.overrides.insert(name.into(), mode).is_some() {
+            return Err(invalid_rules());
+        }
+    }
+    if let Some(pending) = value.get(PENDING_RESETS) {
+        cfg.pending_resets =
+            serde_json::from_value(pending.clone()).map_err(|_| invalid_rules())?;
+        if cfg.pending_resets.len() > 64
+            || cfg
+                .pending_resets
+                .iter()
+                .any(|n| !pcm::valid_name(n) || cfg.overrides.contains_key(n))
+        {
+            return Err(invalid_rules());
+        }
+    }
+    if render(&cfg) != value {
+        return Err(invalid_rules());
+    }
+    Ok(cfg)
 }
 
 fn save_with_previous(
@@ -105,125 +101,97 @@ fn save_with_previous(
     name: String,
     mode: Option<Mode>,
 ) -> Result<Option<Configuration>> {
-    let parent = path.parent().ok_or_else(|| {
-        Failure::new(
-            "configuration_error",
-            "WirePlumber configuration path has no parent directory",
-        )
-    })?;
+    let parent = path.parent().or_fail(
+        "configuration_error",
+        "WirePlumber configuration path has no parent directory",
+    )?;
     if mode.is_none() && !parent.exists() {
         return Ok(None);
     }
     std::fs::create_dir_all(parent)?;
-    let path = files::resolve_parent(path)?;
-    let _lock = pcm_lock()?;
-    let mut config = read(&path)?;
-    let previous = config.clone();
-    if let Some(mode) = mode {
-        if config.overrides.get(&name) == Some(&mode) && !config.pending_resets.contains(&name) {
+    with_pcm_lock(path, |path| {
+        let mut cfg = read(path)?;
+        let prev = cfg.clone();
+        if let Some(mode) = mode {
+            if cfg.overrides.get(&name) == Some(&mode) && !cfg.pending_resets.contains(&name) {
+                return Ok(None);
+            }
+            cfg.pending_resets.remove(&name);
+            cfg.overrides.insert(name, mode);
+            if cfg.overrides.len() > 64 {
+                return fail("too_large", "Too many saved PCM overrides");
+            }
+        } else if cfg.overrides.remove(&name).is_some() {
+            cfg.pending_resets.insert(name);
+            if cfg.pending_resets.len() > 64 {
+                return fail("too_large", "Too many pending PCM resets");
+            }
+        } else if cfg.pending_resets.contains(&name) {
+            return Ok(Some(prev));
+        } else {
             return Ok(None);
         }
-        config.pending_resets.remove(&name);
-        config.overrides.insert(name, mode);
-        if config.overrides.len() > 64 {
-            return Err(Failure::new("too_large", "Too many saved PCM overrides"));
-        }
-    } else if config.overrides.remove(&name).is_some() {
-        // Persist the reset with rule removal so interruption leaves it retryable.
-        config.pending_resets.insert(name);
-        if config.pending_resets.len() > 64 {
-            return Err(Failure::new("too_large", "Too many pending PCM resets"));
-        }
-    } else if config.pending_resets.contains(&name) {
-        return Ok(Some(previous));
-    } else {
-        return Ok(None);
-    }
-    files::write_json(&path, &render(&config), FILE_LIMIT)?;
-    Ok(Some(previous))
+        files::write_json(path, &render(&cfg), FILE_LIMIT)?;
+        Ok(Some(prev))
+    })
 }
 
 #[cfg(test)]
 fn save(path: &Path, name: String, mode: Option<Mode>) -> Result<bool> {
-    save_with_previous(path, name, mode).map(|previous| previous.is_some())
-}
-
-fn restore_configuration(path: &Path, previous: &Configuration) -> Result<()> {
-    let path = files::resolve_parent(path)?;
-    let _lock = pcm_lock()?;
-    files::write_json(&path, &render(previous), FILE_LIMIT)
+    save_with_previous(path, name, mode).map(|prev| prev.is_some())
 }
 
 fn finish_reset(path: &Path, name: &str) -> Result<()> {
-    let path = files::resolve_parent(path)?;
-    let _lock = pcm_lock()?;
-    let mut config = read(&path)?;
-    if config.overrides.contains_key(name) {
-        return Err(Failure::new(
-            "conflict",
-            "The PCM override changed during reset",
-        ));
-    }
-    if config.pending_resets.remove(name) {
-        files::write_json(&path, &render(&config), FILE_LIMIT)?;
-    }
-    Ok(())
+    with_pcm_lock(path, |path| {
+        let mut cfg = read(path)?;
+        if cfg.overrides.contains_key(name) {
+            return fail("conflict", "The PCM override changed during reset");
+        }
+        if cfg.pending_resets.remove(name) {
+            files::write_json(path, &render(&cfg), FILE_LIMIT)?;
+        }
+        Ok(())
+    })
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Read {
-    #[serde(default)]
-    include_pending: bool,
-}
+crate::params!(
+    Read { #[serde(default, rename = "includePending")] include_pending: bool },
+    Probe { identity: Identity },
+    Set { name: String, identity: Option<Identity>, mode: Option<Mode> },
+);
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Probe {
-    identity: Identity,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Set {
-    name: String,
-    identity: Option<Identity>,
-    mode: Option<Mode>,
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    files::blocking("PCM operation stopped unexpectedly", false, work).await
 }
 
 impl Service {
     fn pcm_path(&self) -> Result<PathBuf> {
         self.storage
             .as_ref()
-            .and_then(|store| store.directory.parent())
-            .map(|config| {
-                config.join("wireplumber/wireplumber.conf.d/90-omarchy-audio-control-pcm.conf")
-            })
-            .ok_or_else(|| {
-                Failure::new(
-                    "configuration_error",
-                    "WirePlumber configuration is unavailable",
-                )
-            })
+            .and_then(|s| s.directory.parent())
+            .map(|c| c.join("wireplumber/wireplumber.conf.d/90-omarchy-audio-control-pcm.conf"))
+            .or_fail(
+                "configuration_error",
+                "WirePlumber configuration is unavailable",
+            )
     }
 
     pub(super) async fn pcm_request(&self, request: &Request) -> Result<Value> {
         let path = self.pcm_path()?;
         if request.method == "pcm.read" {
-            let params: Read = request.params()?;
-            let config = blocking(move || read(&path)).await?;
-            return Ok(if params.include_pending {
-                json!({"overrides": config.overrides, "pendingResets": config.pending_resets})
+            let Read { include_pending } = request.params()?;
+            let cfg = blocking(move || read(&path)).await?;
+            return Ok(if include_pending {
+                json!({"overrides": cfg.overrides, "pendingResets": cfg.pending_resets})
             } else {
-                json!(config.overrides)
+                json!(cfg.overrides)
             });
         }
-        let native = self
-            .native
-            .as_ref()
-            .ok_or_else(|| Failure::new("disconnected", "Native audio is unavailable"))?;
-        let _transaction = self.transaction().await?;
-        let _external = FileLock::mutation().await?;
+        let native = self.native()?;
+        let _tx = self.transaction().await?;
+        let _lock = FileLock::mutation().await?;
         if request.method == "pcm.probe" {
             let Probe { identity } = request.params()?;
             return Ok(json!(probe(native, &identity, None).await?));
@@ -233,85 +201,64 @@ impl Service {
             identity,
             mode,
         } = request.params()?;
-        if !pcm::valid_name(&name) || mode.is_some_and(|mode: Mode| !mode.valid()) {
-            return Err(Failure::new(
-                "invalid_params",
-                "Invalid ALSA device or PCM setting",
-            ));
+        if !pcm::valid_name(&name) || mode.is_some_and(|m| !m.valid()) {
+            return fail("invalid_params", "Invalid ALSA device or PCM setting");
         }
-        if let Some(mode) = mode {
-            let identity = identity
+        if let Some(m) = mode {
+            let id = identity
                 .as_ref()
-                .ok_or_else(|| Failure::new("invalid_target", "Select a live ALSA endpoint"))?;
-            if !probe(native, identity, Some(&name)).await?.contains(&mode) {
-                return Err(Failure::new(
+                .or_fail("invalid_target", "Select a live ALSA endpoint")?;
+            if !probe(native, id, Some(&name)).await?.contains(&m) {
+                return fail(
                     "unsupported",
                     "The device does not support this PCM setting",
-                ));
+                );
             }
         }
-        let graph = native.snapshot();
-        let previous = live_node(&graph, &name).map(|node| node.serial.clone());
-        if mode.is_some() && identity.as_ref().map(|id: &Identity| &id.serial) != previous.as_ref()
-        {
-            return Err(Failure::new(
-                "stale_node",
-                "The ALSA device changed before saving",
-            ));
+        let previous = live_node(&native.snapshot(), &name).map(|n| n.serial.clone());
+        if mode.is_some() && identity.as_ref().map(|i| &i.serial) != previous.as_ref() {
+            return fail("stale_node", "The ALSA device changed before saving");
         }
-        self.set_busy_for(true, "pcm.set");
-        let _busy = Busy(self);
-        let previous_config = blocking({
-            let path = path.clone();
-            let name = name.clone();
-            move || save_with_previous(&path, name, mode)
-        })
-        .await?;
-        let Some(previous_config) = previous_config else {
-            return Ok(json!({"outcome":"applied"}));
+        let _busy = self.busy("pcm.set");
+        let (p, n) = (path.clone(), name.clone());
+        let Some(prev_cfg) = blocking(move || save_with_previous(&p, n, mode)).await? else {
+            return Ok(json!({"outcome": "applied"}));
         };
-        if let Err(error) = restart().await {
-            if error.outcome == "unknown" {
-                return Err(error);
+        let restore_prev = |p: PathBuf, c: Configuration| {
+            blocking(move || with_pcm_lock(&p, |p| files::write_json(p, &render(&c), FILE_LIMIT)))
+        };
+        if let Err(err) = restart().await {
+            if err.outcome == "unknown" {
+                return Err(err);
             }
-            if mode.is_some() {
-                let rollback_path = path.clone();
-                if blocking(move || restore_configuration(&rollback_path, &previous_config))
-                    .await
-                    .is_ok()
-                {
-                    return Err(Failure::new(
-                        "not_applied",
-                        "WirePlumber could not restart; the previous PCM setting was restored",
-                    ));
-                }
+            if mode.is_some() && restore_prev(path.clone(), prev_cfg).await.is_ok() {
+                return fail(
+                    "not_applied",
+                    "WirePlumber could not restart; the previous PCM setting was restored",
+                );
             }
-            let message = if mode.is_none() {
+            let msg = if mode.is_none() {
                 "PCM reset pending. WirePlumber could not restart."
             } else {
                 "PCM setting saved. WirePlumber could not restart."
             };
-            return Ok(json!({"outcome":"saved", "message":message}));
+            return Ok(json!({"outcome": "saved", "message": msg}));
         }
-        if let Some(previous) = previous {
-            if !confirm(native, &name, &previous, mode).await {
+        if let Some(prev_serial) = previous {
+            if !confirm(native, &name, &prev_serial, mode).await {
                 if mode.is_some() {
-                    let rollback_path = path.clone();
-                    let restored =
-                        blocking(move || restore_configuration(&rollback_path, &previous_config))
-                            .await
-                            .is_ok()
-                            && restart().await.is_ok();
-                    return Err(if restored {
-                        Failure::new(
+                    let restored = restore_prev(path.clone(), prev_cfg).await.is_ok()
+                        && restart().await.is_ok();
+                    return if restored {
+                        fail(
                             "not_applied",
                             "The device did not confirm the PCM change; the previous setting was restored",
                         )
                     } else {
-                        Failure::unknown(
+                        unknown(
                             "The device did not confirm the PCM change and rollback did not complete",
                         )
-                    });
+                    };
                 }
                 return Ok(json!({
                     "outcome": "saved",
@@ -322,37 +269,28 @@ impl Service {
         if mode.is_none() {
             blocking(move || finish_reset(&path, &name)).await?;
         }
-        Ok(json!({"outcome":"applied"}))
+        Ok(json!({"outcome": "applied"}))
     }
 }
 
 fn live_node<'a>(graph: &'a Graph, name: &str) -> Option<&'a Node> {
-    let node = graph.nodes.values().find(|node| node.name == name)?;
+    let node = graph.nodes.values().find(|n| n.name == name)?;
     pcm::endpoint(graph, node).map(|_| node)
 }
 
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|_| Failure::new("internal_error", "PCM operation stopped unexpectedly"))?
-}
-
-async fn probe(native: &Handle, identity: &Identity, name: Option<&str>) -> Result<Vec<Mode>> {
-    let graph = native.snapshot();
-    let node = native::validate_identity(&graph, identity)?;
-    let endpoint = pcm::endpoint(&graph, node)
-        .filter(|_| name.is_none_or(|name| name == node.name))
-        .ok_or_else(|| Failure::new("invalid_target", "Select a live ALSA endpoint"))?;
-    let modes = blocking(move || pcm::probe(endpoint)).await?;
-    let graph = native.snapshot();
-    let node = native::validate_identity(&graph, identity)?;
-    if pcm::endpoint(&graph, node) != Some(endpoint) {
-        return Err(Failure::new(
+async fn probe(native: &Handle, id: &Identity, name: Option<&str>) -> Result<Vec<Mode>> {
+    let g = native.snapshot();
+    let n = native::validate_identity(&g, id)?;
+    let ep = pcm::endpoint(&g, n)
+        .filter(|_| name.is_none_or(|x| x == n.name))
+        .or_fail("invalid_target", "Select a live ALSA endpoint")?;
+    let modes = blocking(move || pcm::probe(ep)).await?;
+    let g = native.snapshot();
+    if pcm::endpoint(&g, native::validate_identity(&g, id)?) != Some(ep) {
+        return fail(
             "stale_node",
             "The ALSA device changed during the format check",
-        ));
+        );
     }
     Ok(modes)
 }
@@ -369,39 +307,30 @@ async fn restart() -> Result<()> {
             .status(),
     )
     .await
-    .map_err(|_| Failure::unknown("WirePlumber restart timed out"))??;
-    if !status.success() {
-        return Err(Failure::new("not_applied", "Could not restart WirePlumber"));
+    .map_unknown("WirePlumber restart timed out")??;
+    if status.success() {
+        Ok(())
+    } else {
+        fail("not_applied", "Could not restart WirePlumber")
     }
-    Ok(())
 }
 
 async fn confirm(native: &Handle, name: &str, previous: &str, mode: Option<Mode>) -> bool {
-    let mut state = native.subscribe();
-    timeout(Duration::from_secs(8), async {
-        loop {
-            let graph = state.borrow_and_update().clone();
-            if live_node(&graph, name).is_some_and(|node| confirms(node, previous, mode)) {
-                return true;
-            }
-            if state.changed().await.is_err() {
-                return false;
-            }
-        }
-    })
-    .await
-    .unwrap_or(false)
+    native
+        .wait_graph(Duration::from_secs(8), "", "", |g| {
+            Ok(live_node(g, name)
+                .is_some_and(|n| confirms(n, previous, mode))
+                .then_some(()))
+        })
+        .await
+        .is_ok()
 }
 
 fn confirms(node: &Node, previous: &str, mode: Option<Mode>) -> bool {
     node.serial != previous
-        && mode.is_none_or(|mode| {
-            node.properties
-                .get("audio.rate")
-                .and_then(|v| v.parse().ok())
-                == Some(mode.rate)
-                && node.properties.get("audio.format").map(String::as_str)
-                    == Some(mode.format.pipewire())
+        && mode.is_none_or(|m| {
+            node.prop_u32("audio.rate") == Some(m.rate)
+                && node.prop("audio.format") == Some(m.format.pipewire())
         })
 }
 

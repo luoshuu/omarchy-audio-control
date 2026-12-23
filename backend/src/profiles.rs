@@ -1,8 +1,9 @@
 //! Profile transitions preserve endpoint levels and the mute state of live streams.
 //! The caller retains the service transaction and companion mutation lock.
+use crate::files;
 use crate::native::profiles::{Guard, Selection};
 use crate::native::{self, AudioPatch, Graph, Handle, Identity, Node};
-use crate::protocol::{Failure, Result};
+use crate::protocol::{OptExt, ResExt, Result, fail, unknown};
 use crate::storage::{Kind, Storage};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -12,55 +13,29 @@ struct Saved {
     identity: Identity,
     node: Node,
 }
-fn saved(graph: &Graph, node: &Node) -> Result<Saved> {
+fn saved_node(graph: &Graph, node: &Node, check_volumes: bool) -> Result<Saved> {
     if node.serial.is_empty() || node.audio.muted.is_none() {
-        return Err(Failure::new("busy", "Audio endpoint state is updating"));
+        let what = if check_volumes { "endpoint" } else { "stream" };
+        return fail("busy", format!("Audio {what} state is updating"));
     }
-    if node.audio.volumes.len() > 64
-        || node
-            .audio
-            .volumes
-            .iter()
-            .any(|v| !v.is_finite() || !(0.0..=1.5).contains(v))
+    if check_volumes
+        && (node.audio.volumes.len() > 64
+            || node
+                .audio
+                .volumes
+                .iter()
+                .any(|v| !v.is_finite() || !(0.0..=1.5).contains(v)))
     {
-        return Err(Failure::new(
-            "unsupported",
-            "Audio state cannot be safely restored",
-        ));
+        return fail("unsupported", "Audio state cannot be safely restored");
     }
     Ok(Saved {
-        identity: Identity {
-            generation: graph.generation.clone(),
-            id: node.id,
-            serial: node.serial.clone(),
-        },
+        identity: node.identity(graph),
         node: node.clone(),
     })
 }
-fn saved_stream(graph: &Graph, node: &Node) -> Result<Saved> {
-    if node.serial.is_empty() || node.audio.muted.is_none() {
-        return Err(Failure::new("busy", "Audio stream state is updating"));
-    }
-    Ok(Saved {
-        identity: Identity {
-            generation: graph.generation.clone(),
-            id: node.id,
-            serial: node.serial.clone(),
-        },
-        node: node.clone(),
-    })
-}
-fn is_bluez_loopback(node: &Node) -> bool {
-    matches!(
-        node.properties.get("bluez5.loopback").map(String::as_str),
-        Some("true" | "1")
-    )
-}
-fn class(node: &Node) -> &str {
-    node.properties
-        .get("media.class")
-        .map(String::as_str)
-        .unwrap_or("")
+#[cfg(test)]
+fn saved(graph: &Graph, node: &Node) -> Result<Saved> {
+    saved_node(graph, node, true)
 }
 fn live_endpoints(graph: &Graph, guard: &Guard) -> Result<Vec<Identity>> {
     guard.inspect(graph)?;
@@ -68,71 +43,51 @@ fn live_endpoints(graph: &Graph, guard: &Guard) -> Result<Vec<Identity>> {
         .nodes
         .values()
         .filter(|n| {
-            n.properties.get("device.id").and_then(|v| v.parse().ok()) == Some(guard.identity.id)
-                && matches!(class(n), "Audio/Sink" | "Audio/Source")
+            n.prop_u32("device.id") == Some(guard.identity.id)
+                && matches!(n.class(), "Audio/Sink" | "Audio/Source")
                 && !n.serial.is_empty()
         })
-        .map(|n| Identity {
-            generation: graph.generation.clone(),
-            id: n.id,
-            serial: n.serial.clone(),
-        })
+        .map(|n| n.identity(graph))
         .collect())
 }
 fn endpoints(graph: &Graph, guard: &Guard) -> Result<Vec<Saved>> {
     guard.inspect(graph)?;
-    let nodes: Vec<_> = graph
-        .nodes
-        .values()
-        .filter(|n| {
-            let is_inactive_loopback = guard.profile.sources == 0
-                && class(n) == "Audio/Source"
-                && is_bluez_loopback(n)
-                && n.state != "Running";
-            !is_inactive_loopback
-                && n.properties.get("device.id").and_then(|v| v.parse().ok())
-                    == Some(guard.identity.id)
-                && matches!(class(n), "Audio/Sink" | "Audio/Source")
-        })
-        .collect();
+    let nodes = guard.active_endpoints(graph);
     if nodes.len() > 64
         || nodes
             .iter()
             .any(|n| n.name.is_empty() || nodes.iter().filter(|m| m.name == n.name).count() != 1)
     {
-        return Err(Failure::new(
+        return fail(
             "unsupported",
             "Audio endpoints are ambiguous or too numerous",
-        ));
+        );
     }
-    nodes.into_iter().map(|n| saved(graph, n)).collect()
+    nodes
+        .into_iter()
+        .map(|n| saved_node(graph, n, true))
+        .collect()
 }
 fn streams(graph: &Graph, endpoints: &[Saved]) -> Result<Vec<Saved>> {
-    let streams: Vec<_> = graph
+    let list: Vec<_> = graph
         .nodes
         .values()
         .filter(|n| {
-            class(n) == "Stream/Output/Audio"
-                && n.properties.get("application.id").map(String::as_str)
-                    != Some("ssupt.audio-control")
-                && graph.links.values().any(|link| {
-                    matches!(link.state.as_str(), "Active" | "Paused")
-                        && link.output_node == n.id
+            n.class() == "Stream/Output/Audio"
+                && !n.prop_eq("application.id", "ssupt.audio-control")
+                && graph.live_links().any(|l| {
+                    l.output_node == n.id
                         && endpoints
                             .iter()
-                            .any(|e| class(&e.node) == "Audio/Sink" && e.node.id == link.input_node)
+                            .any(|e| e.node.class() == "Audio/Sink" && e.node.id == l.input_node)
                 })
         })
         .collect();
-    if streams.len() > 64 {
-        return Err(Failure::new(
-            "unsupported",
-            "Too many streams for a profile transition",
-        ));
+    if list.len() > 64 {
+        return fail("unsupported", "Too many streams for a profile transition");
     }
-    streams
-        .into_iter()
-        .map(|n| saved_stream(graph, n))
+    list.into_iter()
+        .map(|n| saved_node(graph, n, false))
         .collect()
 }
 fn counts_ready(nodes: &[Saved], guard: &Guard) -> bool {
@@ -141,66 +96,58 @@ fn counts_ready(nodes: &[Saved], guard: &Guard) -> bool {
         ("Audio/Source", guard.profile.sources),
     ]
     .into_iter()
-    .all(|(class_name, expected)| {
+    .all(|(cls, exp)| {
         let count = nodes
             .iter()
             .filter(|n| {
-                class(&n.node) == class_name
-                    && !(expected == 0
-                        && class_name == "Audio/Source"
-                        && is_bluez_loopback(&n.node))
+                n.node.class() == cls
+                    && !(exp == 0 && cls == "Audio/Source" && n.node.is_bluez_loopback())
             })
             .count();
-        if expected == 0 {
+        if exp == 0 {
             count == 0
         } else {
-            count >= expected as usize
+            count >= exp as usize
         }
     })
 }
-fn restore_patch(source: &Saved, new: &Saved) -> AudioPatch {
-    let volumes = if source.node.audio.volumes.is_empty() || new.node.audio.volumes.is_empty() {
+fn restore_patch(src: &Saved, dst: &Saved) -> AudioPatch {
+    let (sv, dv) = (&src.node.audio.volumes, &dst.node.audio.volumes);
+    let volumes = if sv.is_empty() || dv.is_empty() {
         None
-    } else if source.node.audio.volumes.len() == new.node.audio.volumes.len() {
-        Some(source.node.audio.volumes.clone())
+    } else if sv.len() == dv.len() {
+        Some(sv.clone())
     } else {
-        let peak = source
-            .node
-            .audio
-            .volumes
-            .iter()
-            .copied()
-            .fold(0.0_f64, f64::max);
-        Some(vec![peak; new.node.audio.volumes.len()])
+        Some(vec![sv.iter().copied().fold(0.0_f64, f64::max); dv.len()])
     };
     AudioPatch {
-        muted: source.node.audio.muted,
+        muted: src.node.audio.muted,
         volumes,
     }
 }
 fn restore_patches<'a>(old: &[Saved], new: &'a [Saved]) -> Vec<(&'a Saved, AudioPatch)> {
-    let mut patches = vec![];
-    for direction in ["Audio/Sink", "Audio/Source"] {
-        let mut remaining: Vec<_> = old.iter().filter(|n| class(&n.node) == direction).collect();
-        let endpoints: Vec<_> = new.iter().filter(|n| class(&n.node) == direction).collect();
+    let mut patches = Vec::new();
+    for dir in ["Audio/Sink", "Audio/Source"] {
+        let mut rem: Vec<_> = old.iter().filter(|n| n.node.class() == dir).collect();
+        let eps: Vec<_> = new.iter().filter(|n| n.node.class() == dir).collect();
         // Reserve every name match before pairing the remaining endpoints in graph order.
-        let exact: Vec<_> = endpoints
+        let exact: Vec<_> = eps
             .iter()
-            .map(|node| {
-                remaining
-                    .iter()
-                    .position(|source| source.node.name == node.node.name)
-                    .map(|index| remaining.remove(index))
+            .map(|n| {
+                rem.iter()
+                    .position(|s| s.node.name == n.node.name)
+                    .map(|i| rem.remove(i))
             })
             .collect();
-        let mut remaining = remaining.into_iter();
-        patches.extend(endpoints.into_iter().zip(exact).map(|(node, source)| {
-            let source = source.or_else(|| remaining.next()).unwrap_or(node);
-            (node, restore_patch(source, node))
+        let mut rem = rem.into_iter();
+        patches.extend(eps.into_iter().zip(exact).map(|(n, src)| {
+            let src = src.or_else(|| rem.next()).unwrap_or(n);
+            (n, restore_patch(src, n))
         }));
     }
     patches
 }
+
 struct Transition<'a> {
     native: &'a Handle,
     deadline: Instant,
@@ -212,322 +159,202 @@ impl<'a> Transition<'a> {
             deadline: Instant::now() + Duration::from_secs(40),
         }
     }
-    async fn patch(&self, node: &Saved, patch: AudioPatch, guard: Option<&Guard>) -> Result<()> {
+    async fn patch_id(&self, id: Identity, patch: AudioPatch, guard: Option<&Guard>) -> Result<()> {
         if Instant::now() >= self.deadline {
-            return Err(Failure::unknown(
-                "Audio profile restoration deadline reached",
-            ));
+            return unknown("Audio profile restoration deadline reached");
         }
-        self.native
-            .patch_guarded(node.identity.clone(), patch, guard.cloned())
-            .await
+        self.native.patch_guarded(id, patch, guard.cloned()).await
+    }
+    async fn patch(&self, node: &Saved, patch: AudioPatch, guard: Option<&Guard>) -> Result<()> {
+        self.patch_id(node.identity.clone(), patch, guard).await
     }
     async fn mute(&self, nodes: &[Saved], guard: &Guard) -> Result<()> {
-        for node in nodes {
-            self.patch(
-                node,
-                AudioPatch {
-                    muted: Some(true),
-                    volumes: None,
-                },
-                Some(guard),
-            )
-            .await?;
+        for n in nodes {
+            self.patch(n, AudioPatch::mute(Some(true)), Some(guard))
+                .await?;
         }
         let graph = self.native.snapshot();
         guard.inspect(&graph)?;
-        for node in nodes {
-            if native::validate_identity(&graph, &node.identity)?
-                .audio
-                .muted
-                != Some(true)
-            {
-                return Err(Failure::unknown(
-                    "Audio could not be muted before changing the profile",
-                ));
+        for n in nodes {
+            if native::validate_identity(&graph, &n.identity)?.audio.muted != Some(true) {
+                return unknown("Audio could not be muted before changing the profile");
             }
         }
         Ok(())
     }
     async fn restore_mutes(&self, nodes: &[Saved]) -> bool {
-        let mut complete = true;
-        for node in nodes {
-            // A vanished object needs no cleanup. A replacement must not inherit its mute state.
+        let mut ok = true;
+        for n in nodes {
             let graph = self.native.snapshot();
-            match native::validate_identity(&graph, &node.identity) {
-                Ok(live) if live.audio.muted == node.node.audio.muted => continue,
+            match native::validate_identity(&graph, &n.identity) {
+                Ok(live) if live.audio.muted == n.node.audio.muted => continue,
                 Ok(_) => (),
-                Err(error) if error.code == "stale_node" => continue,
+                Err(e) if e.code == "stale_node" => continue,
                 Err(_) => {
-                    complete = false;
+                    ok = false;
                     continue;
                 }
             }
-            if self
-                .patch(
-                    node,
-                    AudioPatch {
-                        muted: node.node.audio.muted,
-                        volumes: None,
-                    },
-                    None,
-                )
+            ok &= self
+                .patch(n, AudioPatch::mute(n.node.audio.muted), None)
                 .await
-                .is_err()
-            {
-                complete = false;
-            }
+                .is_ok();
         }
-        complete
+        ok
     }
     async fn restore_mutes_for_profile(&self, old: &[Saved], guard: &Guard) -> bool {
         let graph = self.native.snapshot();
-        let Ok(identities) = live_endpoints(&graph, guard) else {
+        let Ok(ids) = live_endpoints(&graph, guard) else {
             return self.restore_mutes(old).await;
         };
-        let mut remaining: Vec<&Saved> = old.iter().collect();
-        let mut complete = true;
-        for identity in identities {
-            let Some(live) = graph.nodes.get(&identity.id) else {
+        let mut rem: Vec<&Saved> = old.iter().collect();
+        let mut ok = true;
+        for id in ids {
+            let Some(live) = graph.nodes.get(&id.id) else {
                 continue;
             };
-            let matched = remaining
+            let matched = rem
                 .iter()
-                .position(|s| s.identity.id == identity.id && s.identity.serial == identity.serial)
+                .position(|s| s.identity.matches(live))
                 .or_else(|| {
-                    remaining.iter().position(|s| {
-                        class(&s.node) == class(live)
+                    rem.iter().position(|s| {
+                        s.node.class() == live.class()
                             && !s.node.name.is_empty()
                             && s.node.name == live.name
                     })
                 })
-                .map(|index| remaining.remove(index));
-            let Some(source) = matched else {
-                continue;
-            };
-            if live.audio.muted == source.node.audio.muted {
-                continue;
-            }
-            if Instant::now() >= self.deadline
-                || self
-                    .native
-                    .patch_guarded(
-                        identity,
-                        AudioPatch {
-                            muted: source.node.audio.muted,
-                            volumes: None,
-                        },
-                        Some(guard.clone()),
-                    )
+                .map(|i| rem.remove(i));
+            if let Some(src) = matched.filter(|s| live.audio.muted != s.node.audio.muted) {
+                ok &= self
+                    .patch_id(id, AudioPatch::mute(src.node.audio.muted), Some(guard))
                     .await
-                    .is_err()
-            {
-                complete = false;
+                    .is_ok();
             }
         }
-        complete
+        ok
     }
     async fn settle(&self, guard: &Guard) -> Result<Vec<Saved>> {
         let mut state = self.native.subscribe();
-        // Save the first state of each object, then keep it muted even while
-        // another endpoint is still missing. Identity includes the graph
-        // generation and serial so a reused PipeWire id is a new object.
         let mut observed: Vec<Saved> = Vec::new();
-        let mut ready: Option<(Vec<(u32, String)>, Instant)> = None;
+        let mut ready = None;
+        let available = |g: &Graph| match endpoints(g, guard) {
+            Ok(nodes) => Ok(Some(nodes)),
+            Err(e) if e.code == "busy" => Ok(None),
+            Err(e) => Err(e),
+        };
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 let graph = state.borrow_and_update().clone();
-                match endpoints(&graph, guard) {
-                    Ok(nodes) => {
-                        let mut transient_patch_error = false;
-                        for node in &nodes {
-                            if !observed.iter().any(|prior| {
-                                prior.identity.generation == node.identity.generation
-                                    && prior.identity.id == node.identity.id
-                                    && prior.identity.serial == node.identity.serial
-                            }) {
-                                observed.push(node.clone());
-                            }
-                            if node.node.audio.muted != Some(true) {
-                                match self
-                                    .patch(
-                                        node,
-                                        AudioPatch {
-                                            muted: Some(true),
-                                            volumes: None,
-                                        },
-                                        Some(guard),
-                                    )
-                                    .await
-                                {
-                                    Err(error)
-                                        if matches!(error.code.as_str(), "stale_node" | "busy") =>
-                                    {
-                                        transient_patch_error = true;
-                                    }
-                                    result => result?,
-                                }
-                            }
+                let mut live = None;
+                if let Some(nodes) = available(&graph)? {
+                    let mut transient = false;
+                    for n in &nodes {
+                        if !observed.iter().any(|p| p.identity == n.identity) {
+                            observed.push(n.clone());
                         }
-                        if counts_ready(&nodes, guard) && !transient_patch_error {
-                            let current = self.native.snapshot();
-                            let live = match endpoints(&current, guard) {
-                                Ok(live) => Some(live),
-                                Err(error) if error.code == "busy" => None,
-                                Err(error) => return Err(error),
-                            };
-                            if let Some(live) = live.filter(|live| {
-                                live.iter().all(|node| node.node.audio.muted == Some(true))
-                                    && counts_ready(live, guard)
-                            }) {
-                                let signature: Vec<_> = live
-                                    .iter()
-                                    .map(|node| (node.identity.id, node.identity.serial.clone()))
-                                    .collect();
-                                if ready.as_ref().is_some_and(|(previous, since)| {
-                                    *previous == signature
-                                        && since.elapsed() >= Duration::from_millis(100)
-                                }) {
-                                    return Ok(live
-                                        .into_iter()
-                                        .map(|node| {
-                                            observed
-                                                .iter()
-                                                .find(|first| {
-                                                    first.identity.generation
-                                                        == node.identity.generation
-                                                        && first.identity.id == node.identity.id
-                                                        && first.identity.serial
-                                                            == node.identity.serial
-                                                })
-                                                .cloned()
-                                                .unwrap_or(node)
-                                        })
-                                        .collect());
-                                }
-                                if ready
-                                    .as_ref()
-                                    .is_none_or(|(previous, _)| *previous != signature)
-                                {
-                                    ready = Some((signature, Instant::now()));
-                                }
-                            } else {
-                                ready = None;
+                        if n.node.audio.muted != Some(true) {
+                            match self.patch(n, AudioPatch::mute(Some(true)), Some(guard)).await {
+                                Err(e) if matches!(e.code.as_str(), "stale_node" | "busy") => transient = true,
+                                r => r?,
                             }
-                        } else {
-                            ready = None;
                         }
                     }
-                    Err(e) if e.code == "busy" => ready = None,
-                    Err(e) => return Err(e),
+                    if !transient && counts_ready(&nodes, guard) {
+                        live = available(&self.native.snapshot())?;
+                    }
                 }
+                if let Some(nodes) = live.filter(|l| {
+                    counts_ready(l, guard) && l.iter().all(|n| n.node.audio.muted == Some(true))
+                }) {
+                    let signature: Vec<_> = nodes.iter()
+                        .map(|n| (n.identity.id, n.identity.serial.clone()))
+                        .collect();
+                    match &ready {
+                        Some((prev, since)) if *prev == signature => {
+                            if Instant::elapsed(since) >= Duration::from_millis(100) {
+                                return Ok(nodes.into_iter().map(|n| {
+                                    observed.iter().find(|f| f.identity == n.identity)
+                                        .cloned().unwrap_or(n)
+                                }).collect());
+                            }
+                        }
+                        _ => ready = Some((signature, Instant::now())),
+                    }
+                } else { ready = None; }
                 tokio::select! {
-                    changed = state.changed() => changed.map_err(|_| {
-                        Failure::unknown("Audio disconnected while waiting for endpoints")
-                    })?,
+                    c = state.changed() => c.map_unknown("Audio disconnected while waiting for endpoints")?,
                     _ = tokio::time::sleep(Duration::from_millis(50)) => (),
                 }
             }
         })
         .await
-        .map_err(|_| Failure::unknown("Audio endpoints did not settle after the profile change"))?
+        .map_unknown("Audio endpoints did not settle after the profile change")?
     }
     async fn restore(&self, old: &[Saved], new: &[Saved], guard: &Guard) -> Result<()> {
         self.mute(new, guard).await?;
         let patches = restore_patches(old, new);
-        for (node, patch) in &patches {
-            if patch.volumes.is_some() {
-                self.patch(
-                    node,
-                    AudioPatch {
-                        muted: Some(true),
-                        volumes: patch.volumes.clone(),
-                    },
-                    Some(guard),
-                )
-                .await?;
+        for (n, p) in &patches {
+            if let Some(vols) = &p.volumes {
+                self.patch(n, AudioPatch::levels(vols.clone()), Some(guard))
+                    .await?;
             }
         }
         // Every endpoint's level is restored before any endpoint is unmuted.
-        for (node, patch) in &patches {
-            self.patch(
-                node,
-                AudioPatch {
-                    muted: patch.muted,
-                    volumes: None,
-                },
-                Some(guard),
-            )
-            .await?;
+        for (n, p) in &patches {
+            self.patch(n, AudioPatch::mute(p.muted), Some(guard))
+                .await?;
         }
         let graph = self.native.snapshot();
         guard.inspect(&graph)?;
-        for (node, patch) in patches {
-            native::verify_patch(&graph, &node.identity, &patch)?;
+        for (n, p) in patches {
+            native::verify_patch(&graph, &n.identity, &p)?;
         }
         Ok(())
     }
-    async fn rollback(&self, selection: &Selection, old: &[Saved]) -> Result<()> {
-        let mut state = self.native.subscribe();
-        let current = tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                let graph = state.borrow_and_update().clone();
-                let after = selection.after.inspect(&graph);
-                if after.is_ok() {
-                    return Ok(selection.after.clone());
-                }
-                let before = selection.before.inspect(&graph);
-                if before.is_ok() {
-                    return Ok(selection.before.clone());
-                }
-                if after.as_ref().is_err_and(|error| error.code == "busy")
-                    || before.as_ref().is_err_and(|error| error.code == "busy")
-                {
-                    state.changed().await.map_err(|_| {
-                        Failure::unknown("Audio disconnected during profile rollback")
-                    })?;
-                    continue;
-                }
-                return Err(Failure::unknown(
-                    "Audio device or profile changed externally; rollback was skipped",
-                ));
-            }
-        })
-        .await
-        .map_err(|_| Failure::unknown("Audio profile did not settle before rollback"))??;
-        let graph = self.native.snapshot();
-        // Mute every live endpoint on `current` best-effort (even ones whose
-        // volumes exceeded 150% and failed `settle`), then switch back without
-        // letting an un-mutable endpoint trap the device on the failed profile.
+    async fn rollback(&self, sel: &Selection, old: &[Saved]) -> Result<()> {
+        let current = self
+            .native
+            .wait_graph(
+                Duration::from_secs(3),
+                "Audio profile did not settle before rollback",
+                "Audio disconnected during profile rollback",
+                |g| {
+                    let (after, before) = (sel.after.inspect(g), sel.before.inspect(g));
+                    if after.is_ok() {
+                        Ok(Some(sel.after.clone()))
+                    } else if before.is_ok() {
+                        Ok(Some(sel.before.clone()))
+                    } else if after.is_err_and(|e| e.code == "busy")
+                        || before.is_err_and(|e| e.code == "busy")
+                    {
+                        Ok(None)
+                    } else {
+                        unknown("Audio device or profile changed externally; rollback was skipped")
+                    }
+                },
+            )
+            .await?;
         let mut prepared = Vec::new();
-        if let Ok(identities) = live_endpoints(&graph, &current) {
-            for identity in identities {
+        if let Ok(ids) = live_endpoints(&self.native.snapshot(), &current) {
+            for id in ids {
                 if Instant::now() >= self.deadline {
                     break;
                 }
                 if self
-                    .native
-                    .patch_guarded(
-                        identity.clone(),
-                        AudioPatch {
-                            muted: Some(true),
-                            volumes: None,
-                        },
-                        Some(current.clone()),
-                    )
+                    .patch_id(id.clone(), AudioPatch::mute(Some(true)), Some(&current))
                     .await
                     .is_ok()
                 {
-                    prepared.push(identity);
+                    prepared.push(id);
                 }
             }
         }
         // Reissue even if the cached profile is the original: a silent write may have landed.
         self.native
-            .switch_profile_rollback(current, selection.before.clone(), prepared)
+            .switch_profile(current, sel.before.clone(), prepared, false)
             .await?;
-        let restored = self.settle(&selection.before).await?;
-        self.restore(old, &restored, &selection.before).await
+        let restored = self.settle(&sel.before).await?;
+        self.restore(old, &restored, &sel.before).await
     }
 }
 
@@ -537,103 +364,98 @@ pub async fn select(
     identity: Identity,
     profile: &str,
 ) -> Result<Value> {
-    let selection = Selection::new(&native.snapshot(), identity, profile)?;
-    if selection.address.is_some() {
-        let storage = storage
+    let sel = Selection::new(&native.snapshot(), identity, profile)?;
+    if sel.address.is_some() {
+        let store = storage
             .cloned()
-            .ok_or_else(|| Failure::new("unavailable", "Audio preferences are unavailable"))?;
-        tokio::task::spawn_blocking(move || storage.read(Kind::Preferences))
-            .await
-            .map_err(|_| Failure::new("internal_error", "Could not read audio preferences"))??;
+            .or_fail("unavailable", "Audio preferences are unavailable")?;
+        files::blocking("Could not read audio preferences", false, move || {
+            store.read(Kind::Preferences)
+        })
+        .await?;
     }
-    if selection.before.profile.index != selection.after.profile.index {
+    if sel.before.profile.index != sel.after.profile.index {
         let graph = native.snapshot();
-        let old = endpoints(&graph, &selection.before)?;
-        let streams = streams(&graph, &old)?;
-        let transition = Transition::new(native);
-        let prepare = async {
-            transition.mute(&old, &selection.before).await?;
-            transition.mute(&streams, &selection.before).await
+        let old = endpoints(&graph, &sel.before)?;
+        let strms = streams(&graph, &old)?;
+        let tr = Transition::new(native);
+        let prep = async {
+            tr.mute(&old, &sel.before).await?;
+            tr.mute(&strms, &sel.before).await
         }
         .await;
-        if let Err(error) = prepare {
-            let cleanup = Transition::new(native);
-            let endpoints_ok = cleanup.restore_mutes(&old).await;
-            let streams_ok = cleanup.restore_mutes(&streams).await;
-            return Err(if endpoints_ok && streams_ok {
-                Failure::new("not_applied", format!("Profile unchanged: {error}"))
+        if let Err(err) = prep {
+            let clean = Transition::new(native);
+            let eps_ok = clean.restore_mutes(&old).await;
+            let streams_ok = clean.restore_mutes(&strms).await;
+            return if eps_ok && streams_ok {
+                fail("not_applied", format!("Profile unchanged: {err}"))
             } else {
-                Failure::unknown(
-                    "Profile preparation failed and mute state could not be fully restored",
-                )
-            });
+                unknown("Profile preparation failed and mute state could not be fully restored")
+            };
         }
         let prepared = old
             .iter()
-            .chain(&streams)
+            .chain(&strms)
             .map(|n| n.identity.clone())
             .collect();
         let switch = native
-            .switch_profile(selection.before.clone(), selection.after.clone(), prepared)
+            .switch_profile(sel.before.clone(), sel.after.clone(), prepared, true)
             .await;
         let changed = switch.is_ok();
-        let result = async {
+        let res = async {
             switch?;
-            let new = transition.settle(&selection.after).await?;
-            transition.restore(&old, &new, &selection.after).await
+            let new = tr.settle(&sel.after).await?;
+            tr.restore(&old, &new, &sel.after).await
         }
         .await;
-        if let Err(error) = result {
-            let cleanup = Transition::new(native);
-            let recovery = if changed || error.outcome == "unknown" {
-                let rolled_back = cleanup.rollback(&selection, &old).await.is_ok();
-                if !rolled_back && selection.before.inspect(&native.snapshot()).is_ok() {
-                    let _ = cleanup
-                        .restore_mutes_for_profile(&old, &selection.before)
-                        .await;
+        if let Err(err) = res {
+            let clean = Transition::new(native);
+            let recovered = if changed || err.outcome == "unknown" {
+                let rolled = clean.rollback(&sel, &old).await.is_ok();
+                if !rolled && sel.before.inspect(&native.snapshot()).is_ok() {
+                    let _ = clean.restore_mutes_for_profile(&old, &sel.before).await;
                 }
-                rolled_back
+                rolled
             } else {
-                cleanup.restore_mutes(&old).await
+                clean.restore_mutes(&old).await
             };
-            let streams_ok = cleanup.restore_mutes(&streams).await;
-            return Err(if recovery && streams_ok {
-                Failure::new(
+            let streams_ok = clean.restore_mutes(&strms).await;
+            return if recovered && streams_ok {
+                fail(
                     "not_applied",
-                    format!("{error}; the previous audio state was restored"),
+                    format!("{err}; the previous audio state was restored"),
                 )
             } else {
-                Failure::unknown(
+                unknown(
                     "Profile change failed and the previous audio state could not be fully restored",
                 )
-            });
+            };
         }
-        if !transition.restore_mutes(&streams).await {
-            return Err(Failure::unknown(
+        if !tr.restore_mutes(&strms).await {
+            return unknown(
                 "Audio profile changed, but stream mute state could not be fully restored",
-            ));
-        }
-    }
-    selection
-        .after
-        .inspect(&native.snapshot())
-        .map_err(|_| Failure::unknown("Audio profile changed during restoration"))?;
-    if let Some(address) = selection.address {
-        let storage = storage.unwrap().clone();
-        let profile = selection.after.profile.name;
-        let saved = tokio::task::spawn_blocking(move || {
-            storage.update(Kind::Preferences, |store| {
-                crate::storage::upsert_bluetooth_profile(store, &address, &profile)
-            })
-        })
-        .await;
-        if !matches!(saved, Ok(Ok(_))) {
-            return Ok(
-                json!({"outcome":"persistence_failed","message":"Audio profile changed, but its preference could not be saved"}),
             );
         }
     }
-    Ok(json!({"outcome":"applied"}))
+    sel.after
+        .inspect(&native.snapshot())
+        .map_unknown("Audio profile changed during restoration")?;
+    if let Some(address) = sel.address {
+        let (store, profile) = (storage.unwrap().clone(), sel.after.profile.name);
+        let saved = files::blocking("Could not save audio preferences", false, move || {
+            store.update(Kind::Preferences, |s| {
+                crate::storage::upsert_bluetooth_profile(s, &address, &profile)
+            })
+        })
+        .await;
+        if saved.is_err() {
+            return Ok(
+                json!({"outcome": "persistence_failed", "message": "Audio profile changed, but its preference could not be saved"}),
+            );
+        }
+    }
+    Ok(json!({"outcome": "applied"}))
 }
 
 #[cfg(test)]

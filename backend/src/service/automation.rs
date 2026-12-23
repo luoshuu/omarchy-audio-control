@@ -1,251 +1,203 @@
 //! Subscription-owned reconciliation. Lock retries never replay uncertain changes.
-use super::{Busy, Service};
-use crate::automation::PlannedRoute;
-use crate::files::FileLock;
+use super::Service;
+use super::commands::stream_gone;
+use crate::automation::{self, PlannedRoute};
+use crate::files::{self, FileLock};
+use crate::native::{Graph, Handle};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering};
+use std::time::Duration;
+use tokio::time::{Instant, sleep_until};
+
+fn stopping(service: &Service, shutdown: &tokio::sync::watch::Receiver<bool>) -> bool {
+    *shutdown.borrow() || service.draining.load(Ordering::SeqCst)
+}
+
+fn has_group_work(graph: &Graph, rules: &Value) -> bool {
+    rules["outputGroups"]
+        .as_array()
+        .is_some_and(|g| !g.is_empty())
+        || graph
+            .nodes
+            .values()
+            .any(|n| crate::storage::group_sink(&n.name))
+}
+
+#[derive(Default)]
+struct History {
+    signature: String,
+    groups: String,
+    attempted: BTreeSet<String>,
+    paused: bool,
+}
+
+impl History {
+    fn rules<'a>(&mut self, snapshot: &'a Value) -> Option<&'a Value> {
+        let rules = readable_rules(snapshot);
+        self.paused |= rules.is_none();
+        rules
+    }
+    fn plan(
+        &mut self,
+        service: &Service,
+        native: &Handle,
+    ) -> Option<(String, String, bool, Vec<PlannedRoute>)> {
+        let snapshot = service.state.borrow().clone();
+        let rules = self.rules(&snapshot)?;
+        let graph = native.snapshot();
+        if !graph.ready || *service.users.borrow() == 0 {
+            return None;
+        }
+        let groups = automation::group_signature(&graph, rules);
+        let work = has_group_work(&graph, rules);
+        if !work {
+            service.clear_pending_groups();
+        }
+        let reconcile = work && groups != self.groups;
+        Some((
+            automation::signature(&graph, rules),
+            groups,
+            reconcile,
+            automation::routes(&graph, rules),
+        ))
+    }
+}
 
 impl Service {
+    fn automation_error(&self, message: &str) {
+        self.update_state(|s| s["automationError"] = json!(message));
+    }
     pub(super) fn start_automation(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
-        let mut users = self.users.subscribe();
-        let mut state = self.subscribe();
-        let mut shutdown = self.shutdown.subscribe();
+        let (mut users, mut state, mut shutdown) = (
+            self.users.subscribe(),
+            self.subscribe(),
+            self.shutdown.subscribe(),
+        );
         tokio::spawn(async move {
-            let mut signature = String::new();
-            let mut groups = String::new();
-            let mut attempted = BTreeSet::new();
-            let mut retry = None;
-            let mut paused = false;
-            'reconcile: loop {
-                if *shutdown.borrow() {
-                    return;
-                }
-                tokio::select! {
+            const QUIET: Duration = Duration::from_millis(600);
+            let mut history = History::default();
+            let mut deadline = None;
+            let mut settling = None;
+            while !*shutdown.borrow() {
+                let elapsed = tokio::select! {
                     _ = shutdown.changed() => return,
-                    result = users.changed() => if result.is_err() { return },
-                    result = state.changed() => if result.is_err() { return },
-                    _ = async {
-                        if let Some(deadline) = retry { tokio::time::sleep_until(deadline).await; }
-                        else { std::future::pending::<()>().await; }
-                    } => (),
-                }
-                retry = None;
-                if *shutdown.borrow() {
-                    return;
-                }
+                    r = users.changed() => if r.is_err() { return } else { false },
+                    r = state.changed() => if r.is_err() { return } else { false },
+                    _ = async { if let Some(t) = deadline { sleep_until(t).await } }, if deadline.is_some() => true,
+                };
                 if *users.borrow_and_update() == 0 {
-                    signature.clear();
-                    groups.clear();
-                    attempted.clear();
-                    paused = false;
+                    history = History::default();
+                    settling = None;
+                    deadline = None;
                     continue;
                 }
-                let Some(service) = weak.upgrade() else {
+                let Some(service) = weak.upgrade().filter(|s| !stopping(s, &shutdown)) else {
                     return;
                 };
-                if service.draining.load(std::sync::atomic::Ordering::SeqCst) {
-                    return;
-                }
                 let Some(native) = &service.native else {
                     return;
                 };
-                let pre_snapshot = state.borrow_and_update().clone();
-                let pre_graph = native.snapshot();
-                let Some(pre_rules) = readable_rules(&pre_snapshot) else {
-                    paused = true;
+                let snap = state.borrow_and_update().clone();
+                let Some(rules) = history.rules(&snap) else {
+                    settling = None;
+                    deadline = None;
                     continue;
                 };
-                if !pre_graph.ready {
-                    continue;
-                }
-                let mut output_signature =
-                    crate::automation::group_signature(&pre_graph, pre_rules);
-                let pre_sig = crate::automation::signature(&pre_graph, pre_rules);
-                if !paused && pre_sig == signature && output_signature == groups {
-                    continue;
-                }
-                // A profile can replace a Bluetooth sink several times. Wait
-                // until the output inventory stops changing (bounded by 3s)
-                // before asking Pulse to enumerate it for output-group reconciliation.
-                let now = tokio::time::Instant::now();
-                let max_wait = now + std::time::Duration::from_secs(3);
-                let mut quiet_until = now + std::time::Duration::from_millis(600);
-                loop {
-                    tokio::select! {
-                        _ = shutdown.changed() => return,
-                        result = users.changed() => {
-                            if result.is_err() { return; }
-                            if *users.borrow_and_update() == 0 {
-                                signature.clear();
-                                groups.clear();
-                                attempted.clear();
-                                paused = false;
-                                continue 'reconcile;
-                            }
-                        }
-                        _ = tokio::time::sleep_until(quiet_until) => break,
-                        changed = state.changed() => {
-                            if changed.is_err() { return; }
-                            let Some(next) = readable_rules(&state.borrow_and_update())
-                                .map(|rules| crate::automation::group_signature(&native.snapshot(), rules))
-                            else {
-                                paused = true;
-                                continue 'reconcile;
-                            };
-                            if next != output_signature {
-                                output_signature = next;
-                                quiet_until = (tokio::time::Instant::now()
-                                    + std::time::Duration::from_millis(600))
-                                .min(max_wait);
-                            }
-                        }
-                    }
-                }
-                if *shutdown.borrow() || service.draining.load(std::sync::atomic::Ordering::SeqCst)
-                {
-                    return;
-                }
-                let snapshot = state.borrow_and_update().clone();
                 let graph = native.snapshot();
-                let Some(rules) = readable_rules(&snapshot) else {
-                    paused = true;
-                    continue;
+                // Only inventory changes extend the quiet period, and never past three seconds.
+                let settled = match &mut settling {
+                    Some((previous, limit)) if !elapsed => {
+                        let next = automation::group_signature(&graph, rules);
+                        if next != *previous {
+                            *previous = next;
+                            deadline = Some((Instant::now() + QUIET).min(*limit));
+                        }
+                        continue;
+                    }
+                    _ => settling.take().is_some(),
                 };
-                if paused {
-                    signature.clear();
-                    groups.clear();
-                    paused = false;
+                deadline = None;
+                if settled && std::mem::take(&mut history.paused) {
+                    history.signature.clear();
+                    history.groups.clear();
                 }
                 if !graph.ready {
                     continue;
                 }
-                let next = crate::automation::signature(&graph, rules);
-                let next_groups = crate::automation::group_signature(&graph, rules);
-                if next == signature && next_groups == groups {
-                    continue;
-                }
-                let _transaction = service.mutation.lock().await;
-                if *users.borrow() == 0
-                    || *shutdown.borrow()
-                    || service.draining.load(std::sync::atomic::Ordering::SeqCst)
+                let groups = automation::group_signature(&graph, rules);
+                if !history.paused
+                    && groups == history.groups
+                    && automation::signature(&graph, rules) == history.signature
                 {
                     continue;
                 }
-                // Resolve again after the queue barrier: a scene can replace nodes.
-                let graph = native.snapshot();
-                let snapshot = service.state.borrow().clone();
-                let Some(rules) = readable_rules(&snapshot) else {
-                    paused = true;
+                if !settled {
+                    let now = Instant::now();
+                    settling = Some((groups, now + Duration::from_secs(3)));
+                    deadline = Some(now + QUIET);
+                    continue;
+                }
+                let _tx = service.mutation.lock().await;
+                if *users.borrow() == 0 || stopping(&service, &shutdown) {
+                    continue;
+                }
+                // A scene may have replaced nodes while we waited for the queue.
+                let Some((signature, groups, reconcile, routes)) = history.plan(&service, native)
+                else {
                     continue;
                 };
-                if !graph.ready || *users.borrow() == 0 {
-                    continue;
-                }
-                let next_signature = crate::automation::signature(&graph, rules);
-                let next_groups = crate::automation::group_signature(&graph, rules);
-                let routes = crate::automation::routes(&graph, rules);
-                let routes_attempted = all_routes_attempted(&routes, &mut attempted);
-                let has_group_work = rules["outputGroups"]
-                    .as_array()
-                    .is_some_and(|g| !g.is_empty())
-                    || graph
-                        .nodes
-                        .values()
-                        .any(|n| crate::storage::group_sink(&n.name));
-                if !has_group_work {
-                    service.clear_pending_groups();
-                }
-                let reconcile = next_groups != groups && has_group_work;
-                if !reconcile && routes_attempted {
-                    signature = next_signature;
-                    groups = next_groups;
+                if all_routes_attempted(&routes, &mut history.attempted) && !reconcile {
+                    (history.signature, history.groups) = (signature, groups);
                     continue;
                 }
                 let _lock = match FileLock::mutation().await {
-                    Ok(lock) => lock,
-                    Err(error) => {
-                        // An older release may still own a scene. Nothing was
-                        // admitted: retry the lock, never an uncertain change.
-                        if error.code == "busy" {
-                            retry = Some(
-                                tokio::time::Instant::now() + std::time::Duration::from_secs(1),
-                            );
+                    Ok(l) => l,
+                    Err(e) => {
+                        if e.code == "busy" {
+                            deadline = Some(Instant::now() + Duration::from_secs(1));
                         } else {
-                            signature = next_signature;
-                            service.update_state(|s| {
-                                s["automationError"] =
-                                    json!("Automatic routing could not acquire audio control")
-                            });
+                            history.signature = signature;
+                            service.automation_error(
+                                "Automatic routing could not acquire audio control",
+                            );
                         }
                         continue;
                     }
                 };
-                if *users.borrow() == 0
-                    || *shutdown.borrow()
-                    || service.draining.load(std::sync::atomic::Ordering::SeqCst)
-                {
+                let idle = *users.borrow() == 0 || stopping(&service, &shutdown);
+                if idle || service.reload_stores().await.is_err() {
                     continue;
                 }
-                // A different release/companion could have changed saved rules
-                // while we waited for the cross-process lock. Read and resolve
-                // again under ownership before admitting a change.
-                if service.reload_stores().await.is_err() {
-                    continue;
-                }
-                let graph = native.snapshot();
-                let snapshot = service.state.borrow().clone();
-                let Some(rules) = readable_rules(&snapshot) else {
-                    paused = true;
+                let Some((signature, groups, reconcile, routes)) = history.plan(&service, native)
+                else {
                     continue;
                 };
-                if !graph.ready || *users.borrow() == 0 {
-                    continue;
-                }
-                signature = crate::automation::signature(&graph, rules);
-                let next_groups = crate::automation::group_signature(&graph, rules);
-                let has_group_work = rules["outputGroups"]
-                    .as_array()
-                    .is_some_and(|g| !g.is_empty())
-                    || graph
-                        .nodes
-                        .values()
-                        .any(|n| crate::storage::group_sink(&n.name));
-                if !has_group_work {
-                    service.clear_pending_groups();
-                }
-                let reconcile = next_groups != groups && has_group_work;
-                let routes = crate::automation::routes(&graph, rules);
-                groups = next_groups;
-                service.set_busy(true);
-                let _busy = Busy(&service);
+                (history.signature, history.groups) = (signature, groups);
+                let _busy = service.busy("transaction");
                 if reconcile {
-                    let result = service
+                    let res = service
                         .change_groups(crate::groups::Change::Reconcile)
                         .await;
-                    service.apply_reconcile_state(result);
+                    service.apply_reconcile_state(res);
                 }
                 let started = std::time::Instant::now();
-                let mut pending_tracker = PendingClearTracker::default();
+                let mut tracker = PendingClearTracker::default();
                 let mut cleared_keys = Vec::new();
-                let mut route_iter = routes.into_iter();
-                while let Some(route) = route_iter.next() {
-                    paused = readable_rules(&service.state.borrow()).is_none();
-                    if paused
+                let mut iter = routes.into_iter();
+                for route in iter.by_ref() {
+                    history.paused = readable_rules(&service.state.borrow()).is_none();
+                    if history.paused
                         || *users.borrow() == 0
-                        || *shutdown.borrow()
-                        || service.draining.load(std::sync::atomic::Ordering::SeqCst)
+                        || stopping(&service, &shutdown)
                         || started.elapsed().as_secs() > 60
                     {
-                        pending_tracker.record_incomplete(route.clear_pending);
-                        for remaining in route_iter {
-                            pending_tracker.record_incomplete(remaining.clear_pending);
-                        }
+                        tracker.record_incomplete(route.clear_pending);
                         break;
                     }
-                    if attempted.contains(&route.key) {
-                        pending_tracker.record_incomplete(route.clear_pending);
+                    if history.attempted.contains(&route.key) {
+                        tracker.record_incomplete(route.clear_pending);
                         continue;
                     }
                     match crate::routing::set(native, &route.set).await {
@@ -253,69 +205,56 @@ impl Service {
                             if route.clear_pending.is_some() {
                                 cleared_keys.push(route.key);
                             }
-                            pending_tracker.record_success(route.clear_pending);
+                            tracker.record_success(route.clear_pending);
                         }
-                        Err(error)
-                            if error.code == "stale_node"
-                                && native
-                                    .snapshot()
-                                    .nodes
-                                    .get(&route.set.identity.id)
-                                    .is_none_or(|node| {
-                                        node.serial != route.set.identity.serial
-                                    }) => {}
-                        Err(error) => {
-                            pending_tracker.record_incomplete(route.clear_pending);
-                            attempted.insert(route.key);
-                            service.update_state(|s| {
-                                s["automationError"] =
-                                    json!("An application rule could not be applied")
-                            });
-                            if error.outcome == "unknown" {
-                                for remaining in route_iter {
-                                    pending_tracker.record_incomplete(remaining.clear_pending);
-                                }
+                        Err(e)
+                            if e.code == "stale_node"
+                                && stream_gone(native, &route.set.identity) => {}
+                        Err(e) => {
+                            tracker.record_incomplete(route.clear_pending);
+                            history.attempted.insert(route.key);
+                            service.automation_error("An application rule could not be applied");
+                            if e.outcome == "unknown" {
                                 break;
                             }
                         }
                     }
                 }
-                let cleared_pending = pending_tracker.finish();
-                if !cleared_pending.is_empty() {
+                for rem in iter {
+                    tracker.record_incomplete(rem.clear_pending);
+                }
+                let cleared = tracker.finish();
+                if !cleared.is_empty() {
                     if let Some(storage) = service.storage.clone() {
-                        let saved = tokio::task::spawn_blocking(move || {
-                            storage.update(crate::storage::Kind::Rules, |store| {
-                                for (app, direction) in &cleared_pending {
-                                    crate::storage::set_pending_default(
-                                        store, app, direction, false,
-                                    );
+                        let saved = files::blocking("Store writer stopped", false, move || {
+                            storage.update(crate::storage::Kind::Rules, |s| {
+                                for (a, d) in &cleared {
+                                    crate::storage::set_pending_default(s, a, d, false);
                                 }
                                 Ok(())
                             })
                         })
                         .await;
-                        if !matches!(saved, Ok(Ok(_))) {
-                            for key in cleared_keys {
-                                attempted.insert(key);
-                            }
-                            service.update_state(|s| {
-                                s["automationError"] =
-                                    json!("Automatic routing could not save cleared default rules")
-                            });
+                        if saved.is_err() {
+                            history.attempted.extend(cleared_keys);
+                            service.automation_error(
+                                "Automatic routing could not save cleared default rules",
+                            );
                         }
                         let _ = service.reload_stores().await;
                     }
                 }
-                let final_graph = native.snapshot();
-                let final_snapshot = service.state.borrow().clone();
-                let Some(final_rules) = readable_rules(&final_snapshot) else {
-                    paused = true;
-                    continue;
-                };
-                if !paused && final_graph.ready {
-                    let final_routes = crate::automation::routes(&final_graph, final_rules);
-                    if all_routes_attempted(&final_routes, &mut attempted) {
-                        signature = crate::automation::signature(&final_graph, final_rules);
+                let snap = service.state.borrow().clone();
+                if let Some(rules) = history.rules(&snap) {
+                    let graph = native.snapshot();
+                    if graph.ready
+                        && !history.paused
+                        && all_routes_attempted(
+                            &automation::routes(&graph, rules),
+                            &mut history.attempted,
+                        )
+                    {
+                        history.signature = automation::signature(&graph, rules);
                     }
                 }
             }
@@ -333,32 +272,25 @@ struct PendingClearTracker {
     succeeded: BTreeSet<(String, String)>,
     incomplete: BTreeSet<(String, String)>,
 }
-
 impl PendingClearTracker {
     fn record_success(&mut self, entry: Option<(String, String)>) {
-        if let Some(entry) = entry {
-            self.succeeded.insert(entry);
-        }
+        self.succeeded.extend(entry);
     }
-
     fn record_incomplete(&mut self, entry: Option<(String, String)>) {
-        if let Some(entry) = entry {
-            self.incomplete.insert(entry);
-        }
+        self.incomplete.extend(entry);
     }
-
     fn finish(self) -> Vec<(String, String)> {
         self.succeeded
             .into_iter()
-            .filter(|entry| !self.incomplete.contains(entry))
+            .filter(|e| !self.incomplete.contains(e))
             .collect()
     }
 }
 
 fn all_routes_attempted(routes: &[PlannedRoute], attempted: &mut BTreeSet<String>) -> bool {
-    let active_keys: BTreeSet<_> = routes.iter().map(|route| route.key.as_str()).collect();
-    attempted.retain(|key| active_keys.contains(key.as_str()));
-    active_keys.len() == attempted.len()
+    let active: BTreeSet<_> = routes.iter().map(|r| r.key.as_str()).collect();
+    attempted.retain(|k| active.contains(k.as_str()));
+    active.len() == attempted.len()
 }
 
 #[cfg(test)]

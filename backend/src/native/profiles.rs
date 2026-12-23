@@ -1,11 +1,10 @@
 //! Profile writes use the existing device proxy and wait for fresh SPA state.
-use super::{
-    Completion, Device, Graph, Handle, Identity, Message, Proxies, catalog, validate_identity,
+use super::{Device, Graph, Handle, Identity, Node, Proxies, audio, catalog, validate_identity};
+use crate::protocol::{OptExt, Result, fail, unknown};
+use pipewire::spa::{
+    self,
+    pod::{Property, Value},
 };
-use crate::protocol::{Failure, Result};
-use pipewire::spa;
-use std::{io::Cursor, time::Duration};
-use tokio::sync::oneshot;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Guard {
@@ -14,41 +13,44 @@ pub(crate) struct Guard {
 }
 
 pub(crate) fn device<'a>(graph: &'a Graph, identity: &Identity) -> Result<&'a Device> {
-    if !graph.ready || !graph.connected || graph.generation != identity.generation {
-        return Err(Failure::new(
-            "stale_graph",
-            "Audio graph changed; refresh before retrying",
-        ));
-    }
-    let device = graph
+    identity.validate_graph(graph)?;
+    let dev = graph
         .devices
         .get(&identity.id)
-        .filter(|d| {
-            !identity.serial.is_empty()
-                && d.properties.get("object.serial") == Some(&identity.serial)
-        })
-        .ok_or_else(|| Failure::new("stale_device", "Audio device disappeared or was replaced"))?;
-    if !device.catalog_ready || device.param_request.is_some() {
-        return Err(Failure::new("busy", "Audio profiles are updating"));
+        .filter(|d| !identity.serial.is_empty() && d.serial() == Some(identity.serial.as_str()))
+        .or_fail("stale_device", "Audio device disappeared or was replaced")?;
+    if !dev.catalog_ready || dev.param_request.is_some() {
+        return fail("busy", "Audio profiles are updating");
     }
-    Ok(device)
+    Ok(dev)
 }
 impl Guard {
     pub fn inspect<'a>(&self, graph: &'a Graph) -> Result<&'a Device> {
-        let device = device(graph, &self.identity)?;
-        let card = catalog::card(graph, device).ok_or_else(|| {
-            Failure::new("unavailable", "Audio profiles are unavailable or ambiguous")
-        })?;
+        let dev = device(graph, &self.identity)?;
+        let card = catalog::card(graph, dev)
+            .or_fail("unavailable", "Audio profiles are unavailable or ambiguous")?;
         if !card
             .active
             .is_some_and(|p| p.index == self.profile.index && p.name == self.profile.name)
         {
-            return Err(Failure::new(
-                "conflict",
-                "Another client changed the audio profile",
-            ));
+            return fail("conflict", "Another client changed the audio profile");
         }
-        Ok(device)
+        Ok(dev)
+    }
+    pub(crate) fn active_endpoints<'a>(&self, graph: &'a Graph) -> Vec<&'a Node> {
+        graph
+            .nodes
+            .values()
+            .filter(|n| {
+                let inactive_bt = self.profile.sources == 0
+                    && n.class() == "Audio/Source"
+                    && n.is_bluez_loopback()
+                    && n.state != "Running";
+                !inactive_bt
+                    && n.prop_u32("device.id") == Some(self.identity.id)
+                    && matches!(n.class(), "Audio/Sink" | "Audio/Source")
+            })
+            .collect()
     }
 }
 
@@ -59,52 +61,36 @@ pub(crate) struct Selection {
 }
 impl Selection {
     pub fn new(graph: &Graph, identity: Identity, profile: &str) -> Result<Self> {
-        if profile.is_empty()
-            || crate::storage::identifier(&serde_json::json!(profile), 160) != profile
-        {
-            return Err(Failure::new("invalid_params", "Invalid audio profile"));
+        if !crate::storage::is_valid_id(profile, 160) {
+            return fail("invalid_params", "Invalid audio profile");
         }
-        let device = device(graph, &identity)?;
-        if !device.profile_writable {
-            return Err(Failure::new(
-                "unsupported",
-                "This device does not allow profile changes",
-            ));
+        let dev = device(graph, &identity)?;
+        if !dev.profile_writable {
+            return fail("unsupported", "This device does not allow profile changes");
         }
-        let card = catalog::card(graph, device).ok_or_else(|| {
-            Failure::new("unavailable", "Audio profiles are unavailable or ambiguous")
-        })?;
+        let card = catalog::card(graph, dev)
+            .or_fail("unavailable", "Audio profiles are unavailable or ambiguous")?;
         let before = card
             .active
-            .ok_or_else(|| Failure::new("unsupported", "The current audio profile is unknown"))?;
+            .or_fail("unsupported", "The current audio profile is unknown")?;
         let after = card
             .choices
             .iter()
             .find(|p| p.name == profile)
-            .ok_or_else(|| {
-                Failure::new("unavailable", "That audio profile is no longer available")
-            })?;
-        let address = if card.bluetooth {
-            let raw = device
-                .properties
-                .get("api.bluez5.address")
-                .or_else(|| device.properties.get("device.string"));
-            let address: String = raw
-                .into_iter()
-                .flat_map(|s| s.chars())
-                .filter(char::is_ascii_hexdigit)
-                .map(|c| c.to_ascii_lowercase())
-                .collect();
-            if address.len() != 12 {
-                return Err(Failure::new(
-                    "unavailable",
-                    "Bluetooth device address is unavailable",
-                ));
-            }
-            Some(address)
-        } else {
-            None
-        };
+            .or_fail("unavailable", "That audio profile is no longer available")?;
+        let address = card
+            .bluetooth
+            .then(|| {
+                dev.prop("api.bluez5.address")
+                    .or_else(|| dev.prop("device.string"))
+                    .and_then(|raw| {
+                        crate::storage::strict_bluetooth_address(
+                            raw.strip_prefix("bluez_card.").unwrap_or(raw),
+                        )
+                    })
+                    .or_fail("unavailable", "Bluetooth device address is unavailable")
+            })
+            .transpose()?;
         Ok(Self {
             before: Guard {
                 identity: identity.clone(),
@@ -120,134 +106,83 @@ impl Selection {
 }
 
 #[derive(Clone)]
-pub(super) struct Change {
+struct Change {
     before: Guard,
     after: Guard,
     observed: u64,
     prepared: Vec<Identity>,
     require_prepared: bool,
 }
-pub(super) struct Command {
-    pub change: Change,
-    pub completion: Completion,
-}
 impl Change {
     fn validate(&self, graph: &Graph) -> Result<u32> {
-        let device = self.before.inspect(graph)?;
-        if !device.profile_writable || device.profile_revision != self.observed {
-            return Err(Failure::new(
+        let dev = self.before.inspect(graph)?;
+        if !dev.profile_writable || dev.profile_revision != self.observed {
+            return fail(
                 "conflict",
                 "Audio profile changed before the operation started",
-            ));
+            );
         }
-        let card = catalog::card(graph, device).unwrap();
+        let card = catalog::card(graph, dev).unwrap();
         if !card
             .choices
             .iter()
             .any(|p| p.index == self.after.profile.index && p.name == self.after.profile.name)
         {
-            return Err(Failure::new(
-                "unavailable",
-                "That audio profile is no longer available",
-            ));
+            return fail("unavailable", "That audio profile is no longer available");
         }
         if self.require_prepared {
-            for identity in &self.prepared {
-                let node = validate_identity(graph, identity)?;
-                let muted = super::audio::route_for(graph, node)
-                    .and_then(|(_, route)| route.audio.muted)
+            for id in &self.prepared {
+                let node = validate_identity(graph, id)?;
+                let muted = audio::route_for(graph, node)
+                    .and_then(|(_, r)| r.audio.muted)
                     .or(node.audio.muted);
                 if muted != Some(true) {
-                    return Err(Failure::new(
-                        "conflict",
-                        "Audio changed during profile preparation",
-                    ));
+                    return fail("conflict", "Audio changed during profile preparation");
                 }
             }
-            if graph.nodes.values().any(|n| {
-                let class = n.properties.get("media.class").map(String::as_str);
-                let inactive_bluez_loopback = self.before.profile.sources == 0
-                    && class == Some("Audio/Source")
-                    && matches!(
-                        n.properties.get("bluez5.loopback").map(String::as_str),
-                        Some("true" | "1")
-                    )
-                    && n.state != "Running";
-                !inactive_bluez_loopback
-                    && n.properties.get("device.id").and_then(|v| v.parse().ok()) == Some(device.id)
-                    && matches!(class, Some("Audio/Sink" | "Audio/Source"))
-                    && !self
-                        .prepared
-                        .iter()
-                        .any(|id| id.id == n.id && id.serial == n.serial)
-            }) {
-                return Err(Failure::new(
+            if self
+                .before
+                .active_endpoints(graph)
+                .into_iter()
+                .any(|n| !self.prepared.iter().any(|id| id.matches(n)))
+            {
+                return fail(
                     "conflict",
                     "Audio endpoints changed during profile preparation",
-                ));
+                );
             }
         }
-        Ok(device.id)
+        Ok(dev.id)
     }
-    pub(super) fn apply(&self, graph: &Graph, proxies: &Proxies) -> Result<u32> {
+    fn apply(&self, graph: &Graph, proxies: &Proxies) -> Result<()> {
         let device_id = self.validate(graph)?;
-        let proxy = proxies
-            .devices
-            .get(&device_id)
-            .ok_or_else(|| Failure::new("stale_device", "Audio device disappeared"))?;
         let data = profile_pod(self.after.profile.index)?;
-        let pod = spa::pod::Pod::from_bytes(&data)
-            .ok_or_else(|| Failure::new("encoding_error", "Invalid audio profile parameters"))?;
-        proxy
-            .device
-            .set_param(spa::param::ParamType::Profile, 0, pod);
-        Ok(device_id)
+        audio::set_device_pod(
+            proxies,
+            device_id,
+            "stale_device",
+            spa::param::ParamType::Profile,
+            &data,
+            "audio profile parameters",
+        )
     }
 }
+
 fn profile_pod(index: i32) -> Result<Vec<u8>> {
-    use spa::pod::{Object, Property, Value};
-    let value = Value::Object(Object {
-        type_: spa::sys::SPA_TYPE_OBJECT_ParamProfile,
-        id: spa::sys::SPA_PARAM_Profile,
-        properties: vec![
+    audio::encode_pod(
+        spa::sys::SPA_TYPE_OBJECT_ParamProfile,
+        spa::sys::SPA_PARAM_Profile,
+        vec![
             Property::new(spa::sys::SPA_PARAM_PROFILE_index, Value::Int(index)),
             Property::new(spa::sys::SPA_PARAM_PROFILE_save, Value::Bool(true)),
         ],
-    });
-    spa::pod::serialize::PodSerializer::serialize(Cursor::new(Vec::new()), &value)
-        .map(|(output, _)| output.into_inner())
-        .map_err(|_| {
-            Failure::new(
-                "encoding_error",
-                "Could not encode audio profile parameters",
-            )
-        })
+        "encoding_error",
+        "Could not encode audio profile parameters",
+    )
 }
 impl Handle {
-    /// The caller retains the transaction/lock and restores endpoints and streams.
+    /// Rollback must be able to leave a broken target even when muting failed.
     pub(crate) async fn switch_profile(
-        &self,
-        before: Guard,
-        after: Guard,
-        prepared: Vec<Identity>,
-    ) -> Result<()> {
-        self.switch_profile_with_guard(before, after, prepared, true)
-            .await
-    }
-
-    /// Rollback must be able to leave a broken target profile even if an
-    /// endpoint on that profile cannot be normalized or muted first.
-    pub(crate) async fn switch_profile_rollback(
-        &self,
-        before: Guard,
-        after: Guard,
-        prepared: Vec<Identity>,
-    ) -> Result<()> {
-        self.switch_profile_with_guard(before, after, prepared, false)
-            .await
-    }
-
-    async fn switch_profile_with_guard(
         &self,
         before: Guard,
         after: Guard,
@@ -262,66 +197,30 @@ impl Handle {
             prepared,
             require_prepared,
         };
-        let permit = self
-            .inner
-            .permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Failure::new("busy", "Native command queue is full"))?;
-        let sender = self
-            .inner
-            .sender
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .ok_or_else(|| Failure::new("disconnected", "PipeWire is unavailable"))?;
-        let (reply, receive) = oneshot::channel();
-        let mut state = self.subscribe();
-        sender
-            .send(Message::Profile(Command {
-                change: change.clone(),
-                completion: Completion {
-                    reply,
-                    _permit: permit,
-                },
-            }))
-            .map_err(|_| Failure::new("disconnected", "PipeWire is unavailable"))?;
-        drop(sender);
-        tokio::time::timeout(Duration::from_secs(3), async {
-            receive.await.map_err(|_| {
-                Failure::unknown("PipeWire disconnected during profile selection")
-            })??;
-            loop {
-                let graph = state.borrow_and_update().clone();
-                match device(&graph, &change.after.identity) {
-                    Ok(device) => {
-                        if device.profile_revision != observed
-                            && change.after.inspect(&graph).is_ok()
-                        {
-                            return Ok(());
-                        }
-                        if device.profile_revision != observed
-                            && change.before.inspect(&graph).is_err()
-                        {
-                            return Err(Failure::unknown(
-                                "Another client changed the audio profile",
-                            ));
-                        }
-                    }
-                    Err(e) if e.code == "busy" => (),
-                    Err(_) => {
-                        return Err(Failure::unknown(
-                            "Audio device changed during profile selection",
-                        ));
-                    }
+        let expected = change.clone();
+        self.send_and_wait(
+            move |graph, proxies| change.apply(graph, proxies),
+            "PipeWire disconnected during profile selection",
+            "Audio profile change was not confirmed",
+            move |graph| match device(graph, &expected.after.identity) {
+                Ok(dev)
+                    if dev.profile_revision != observed
+                        && expected.after.inspect(graph).is_ok() =>
+                {
+                    Ok(true)
                 }
-                state.changed().await.map_err(|_| {
-                    Failure::unknown("PipeWire disconnected during profile selection")
-                })?;
-            }
-        })
+                Ok(dev)
+                    if dev.profile_revision != observed
+                        && expected.before.inspect(graph).is_err() =>
+                {
+                    unknown("Another client changed the audio profile")
+                }
+                Ok(_) => Ok(false),
+                Err(e) if e.code == "busy" => Ok(false),
+                Err(_) => unknown("Audio device changed during profile selection"),
+            },
+        )
         .await
-        .map_err(|_| Failure::unknown("Audio profile change was not confirmed"))?
     }
 }
 
@@ -498,6 +397,29 @@ pub(crate) mod tests {
         assert_eq!(
             stale_rollback.validate(&graph).unwrap_err().code,
             "conflict"
+        );
+    }
+    #[test]
+    fn bluetooth_profile_selection_enforces_strict_mac_and_bluez_card_prefix() {
+        let (mut graph, identity) = graph();
+        let dev = graph.devices.get_mut(&7).unwrap();
+        dev.properties.remove("api.bluez5.address");
+        dev.properties.insert(
+            "device.string".into(),
+            "bluez_card.AA_BB_CC_DD_EE_FF".into(),
+        );
+        let sel = Selection::new(&graph, identity.clone(), "headset").unwrap();
+        assert_eq!(sel.address.as_deref(), Some("aabbccddeeff"));
+
+        let dev = graph.devices.get_mut(&7).unwrap();
+        dev.properties
+            .insert("device.string".into(), "hw:00:11:22:33:44:55".into());
+        assert_eq!(
+            Selection::new(&graph, identity, "headset")
+                .err()
+                .unwrap()
+                .code,
+            "unavailable"
         );
     }
 }

@@ -1,253 +1,245 @@
 //! Event-driven rule and output-group reconciliation. A UI subscription is a
 //! lease: disabling the plugin prevents new automatic changes.
-use crate::native::{Graph, Node};
-use crate::{routing, storage};
-use serde_json::{Value, json};
+use crate::native::{Graph, Node, catalog};
+use crate::routing::{self, Direction, LinkTargets, Mode};
+use crate::storage::{self, FastMap};
+use serde::Serialize;
+use serde_json::Value;
 
-fn class(node: &Node) -> &str {
-    node.properties
-        .get("media.class")
-        .map(String::as_str)
-        .unwrap_or("")
-}
-pub fn app(node: &Node) -> String {
-    let label = [
+fn app_raw(node: &Node) -> &str {
+    [
         "application.name",
         "node.description",
         "media.name",
         "node.name",
     ]
     .iter()
-    .find_map(|key| node.properties.get(*key).filter(|v| !v.is_empty()))
-    .unwrap_or(&node.name);
-    storage::label(&json!(label), 120).to_ascii_lowercase()
+    .find_map(|k| node.prop(k).filter(|v| !v.is_empty()))
+    .unwrap_or(&node.name)
 }
+pub fn app(node: &Node) -> String {
+    let mut out = String::new();
+    storage::push_clean_label(&mut out, app_raw(node), 120, true);
+    out
+}
+
 pub fn signature(graph: &Graph, rules: &Value) -> String {
     let topology: Vec<_> = graph
         .nodes
         .values()
-        .filter(|n| class(n).starts_with("Audio/") || class(n).starts_with("Stream/"))
-        .map(|n| {
-            json!([
-                n.id,
-                n.serial,
-                n.name,
-                class(n),
-                app(n),
-                !n.state.is_empty(),
-                class(n) != "Audio/Sink" || crate::native::catalog::output_available(graph, n)
-            ])
+        .filter_map(|n| {
+            let class = n.class();
+            (class.starts_with("Audio/") || class.starts_with("Stream/")).then(|| {
+                (
+                    n.id,
+                    &n.serial,
+                    &n.name,
+                    class,
+                    app(n),
+                    !n.state.is_empty(),
+                    class != "Audio/Sink" || catalog::output_available(graph, n),
+                )
+            })
         })
         .collect();
-    let has_app_automation = rules["appRules"]
+    let apps = rules["appRules"].as_array();
+    let pending = rules["pendingDefaultRoutes"]
         .as_array()
-        .is_some_and(|items| !items.is_empty())
-        || rules["pendingDefaultRoutes"]
-            .as_array()
-            .is_some_and(|items| !items.is_empty());
-    let routes = if has_app_automation {
-        crate::routing::snapshot(graph)
-    } else {
-        Value::Null
-    };
-    let recording_loopbacks = if rules["appRules"]
-        .as_array()
-        .is_some_and(|items| items.iter().any(|rule| rule["direction"] == "recording"))
-    {
-        json!([
-            crate::native::catalog::input_loopbacks(graph),
-            crate::native::catalog::recording_route_loopbacks(graph)
-        ])
-    } else {
-        Value::Null
-    };
-    let defaults = if rules["pendingDefaultRoutes"]
-        .as_array()
-        .is_some_and(|pending| !pending.is_empty())
-    {
-        json!([
-            crate::routing::default_name(graph, crate::routing::Direction::Playback),
-            crate::routing::default_name(graph, crate::routing::Direction::Recording)
-        ])
-    } else {
-        Value::Null
-    };
-    json!([
-        graph.generation,
+        .is_some_and(|p| !p.is_empty());
+    let routes = (pending || apps.is_some_and(|a| !a.is_empty())).then(|| routing::snapshot(graph));
+    let loopbacks = apps
+        .is_some_and(|a| a.iter().any(|r| r["direction"] == "recording"))
+        .then(|| {
+            (
+                catalog::input_loopbacks(graph),
+                catalog::recording_route_loopbacks(graph),
+            )
+        });
+    let defaults = pending.then(|| {
+        [Direction::Playback, Direction::Recording].map(|d| routing::default_name(graph, d))
+    });
+    serde_json::to_string(&(
+        &graph.generation,
         graph.ready,
         topology,
         routes,
-        recording_loopbacks,
-        rules["appRules"],
-        rules["pendingDefaultRoutes"],
+        loopbacks,
+        &rules["appRules"],
+        &rules["pendingDefaultRoutes"],
         defaults,
-        rules["outputGroups"]
-    ])
-    .to_string()
+        &rules["outputGroups"],
+    ))
+    .unwrap()
 }
+
 pub fn group_signature(graph: &Graph, rules: &Value) -> String {
-    let nodes: Vec<_> = graph
-        .nodes
-        .values()
-        .filter(|n| {
-            class(n) == "Audio/Sink"
-                || (class(n) == "Stream/Output/Audio"
-                    && n.name.starts_with("output.omarchy_audio_group_"))
-        })
-        .map(|n| json!([n.id, n.serial, n.name, !n.state.is_empty()]))
-        .collect();
-    // An orphan may still be the default or have applications linked to it.
-    // Reconsider deferred removal when its use changes without replacing nodes.
-    let default = crate::routing::default_name(graph, crate::routing::Direction::Playback);
-    let usage: Vec<_> = graph
-        .nodes
-        .values()
-        .filter(|n| storage::group_sink(&n.name))
-        .map(|n| {
-            let consumers: Vec<_> = graph
-                .links
-                .values()
-                .filter(|l| l.input_node == n.id && matches!(l.state.as_str(), "Active" | "Paused"))
-                .map(|l| l.output_node)
-                .collect();
-            json!([n.id, default.as_deref() == Some(&n.name), consumers])
-        })
-        .collect();
-    let slave_links: Vec<_> = graph
-        .nodes
-        .values()
-        .filter(|n| {
-            class(n) == "Stream/Output/Audio" && n.name.starts_with("output.omarchy_audio_group_")
-        })
-        .map(|n| {
-            let targets: Vec<_> = graph
-                .links
-                .values()
-                .filter(|l| {
-                    l.output_node == n.id && matches!(l.state.as_str(), "Active" | "Paused")
-                })
-                .map(|l| l.input_node)
-                .collect();
-            json!([n.id, targets])
-        })
-        .collect();
-    json!([
-        graph.generation,
+    let default = routing::default_name(graph, Direction::Playback);
+    let (mut nodes, mut usage, mut slaves) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut sinks, mut outputs) = (FastMap::default(), FastMap::default());
+    for n in graph.nodes.values() {
+        let class = n.class();
+        let slave =
+            class == "Stream/Output/Audio" && n.name.starts_with("output.omarchy_audio_group_");
+        if class == "Audio/Sink" || slave {
+            nodes.push((n.id, &n.serial, &n.name, !n.state.is_empty()));
+        }
+        if storage::group_sink(&n.name) {
+            sinks.insert(n.id, usage.len());
+            usage.push((n.id, default.as_ref() == Some(&n.name), Vec::new()));
+        }
+        if slave {
+            outputs.insert(n.id, slaves.len());
+            slaves.push((n.id, Vec::new()));
+        }
+    }
+    // Preserve node and link order while collecting dependencies in one pass.
+    if !usage.is_empty() || !slaves.is_empty() {
+        for link in graph.live_links() {
+            if let Some(&i) = sinks.get(&link.input_node) {
+                usage[i].2.push(link.output_node);
+            }
+            if let Some(&i) = outputs.get(&link.output_node) {
+                slaves[i].1.push(link.input_node);
+            }
+        }
+    }
+    serde_json::to_string(&(
+        &graph.generation,
         nodes,
-        rules["outputGroups"],
+        &rules["outputGroups"],
         usage,
-        slave_links
-    ])
-    .to_string()
+        slaves,
+    ))
+    .unwrap()
 }
+
 pub struct PlannedRoute {
     pub key: String,
-    pub set: crate::routing::Set,
+    pub set: routing::Set,
     pub clear_pending: Option<(String, String)>,
 }
 
+// Only overrides have a trailing availability bit in the comparison key.
+#[derive(Serialize)]
+struct RouteKey<'a>(
+    &'a str,
+    u32,
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+    u32,
+    &'a str,
+    &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")] Option<bool>,
+);
+
 pub fn routes(graph: &Graph, rules: &Value) -> Vec<PlannedRoute> {
-    let mut result = Vec::new();
-    for stream in graph.nodes.values().filter(|n| !n.serial.is_empty()) {
-        let Some(direction) = crate::routing::stream_direction(stream) else {
-            continue;
-        };
-        let app = app(stream);
-        if let Some(rule) = rules["appRules"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|r| r["app"] == app && r["direction"] == direction.name())
-        {
-            let mut targets = graph.nodes.values().filter(|n| {
-                routing::route_available(graph, n, direction, routing::Mode::Override)
-                    && rule["target"] == n.name
-                    && !n.serial.is_empty()
-            });
-            let Some(target) = targets.next() else {
-                continue;
-            };
-            if targets.next().is_some() {
-                continue;
+    let mut plans = FastMap::default();
+    let mut endpoints = FastMap::default();
+    let mut streams = Vec::new();
+    let apps = rules["appRules"].as_array().map_or(&[][..], Vec::as_slice);
+    let pending = rules["pendingDefaultRoutes"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    if apps.is_empty() && pending.is_empty() {
+        return Vec::new();
+    }
+    let mut name_counts = FastMap::default();
+    name_counts.reserve(graph.nodes.len());
+    for node in graph.nodes.values() {
+        *name_counts.entry(node.name.as_str()).or_insert(0usize) += 1;
+    }
+    for node in graph
+        .nodes
+        .values()
+        .filter(|n| !n.serial.is_empty() && !n.state.is_empty())
+    {
+        if node.class().starts_with("Stream/") {
+            if let Some(dir) = routing::stream_direction(node) {
+                streams.push((node, dir));
             }
-            let live = routing::endpoint_available(graph, target, direction);
-            if live
-                && crate::routing::target(graph, stream, direction)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|current| {
-                        current.id == target.id && current.serial == target.serial
-                    })
-                && crate::routing::explicit(graph, stream).unwrap_or(false)
+        } else if let Some(dir) = routing::endpoint_direction(node) {
+            if name_counts.get(node.name.as_str()).copied() != Some(1)
+                || !routing::is_u64_str(&node.serial)
+                || !storage::is_valid_id(&node.name, 160)
             {
                 continue;
             }
-            let key = json!([
-                graph.generation,
-                stream.id,
-                stream.serial,
-                app,
-                direction.name(),
-                "override",
-                target.id,
-                target.serial,
-                target.name,
-                live
-            ])
-            .to_string();
-            result.push(PlannedRoute {
-                key,
-                set: crate::routing::Set {
-                    identity: crate::routing::identity(graph, stream),
-                    target: crate::routing::identity(graph, target),
-                    mode: crate::routing::Mode::Override,
-                },
-                clear_pending: None,
-            });
-            continue;
+            let live = routing::endpoint_available(graph, node, dir);
+            let available = live
+                || (dir == Direction::Recording && catalog::input_route_available(graph, node));
+            for (mode, ok) in [(Mode::Default, live), (Mode::Override, available)] {
+                if ok {
+                    endpoints.insert(
+                        (dir.name(), node.name.as_str(), mode as usize),
+                        (node, live),
+                    );
+                }
+            }
         }
-        let pending = rules["pendingDefaultRoutes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|entry| entry["app"] == app && entry["direction"] == direction.name());
-        if !pending {
-            continue;
+    }
+    // Resolve each rule once for all matching streams. An unavailable override
+    // still shadows later rules and pending defaults for the same application.
+    let defaults =
+        [Direction::Playback, Direction::Recording].map(|dir| routing::default_name(graph, dir));
+    for (mode, records) in [(Mode::Override, apps), (Mode::Default, pending)] {
+        for entry in records {
+            let (Some(app), Some(dir)) = (entry["app"].as_str(), entry["direction"].as_str())
+            else {
+                continue;
+            };
+            let name = match mode {
+                Mode::Override => entry["target"].as_str(),
+                Mode::Default => defaults[usize::from(dir == "recording")].as_deref(),
+            };
+            let target = name
+                .and_then(|name| endpoints.get(&(dir, name, mode as usize)))
+                .copied();
+            plans.entry((app, dir)).or_insert((mode, target));
         }
-        let Some(default_name) = crate::routing::default_name(graph, direction) else {
+    }
+    let links = LinkTargets::build(graph, true);
+    let mut result = Vec::with_capacity(streams.len());
+    let mut app = String::with_capacity(64);
+    for (stream, dir) in streams {
+        app.clear();
+        storage::push_clean_label(&mut app, app_raw(stream), 120, true);
+        let Some(&(mode, Some((target, live)))) = plans.get(&(app.as_str(), dir.name())) else {
             continue;
         };
-        let mut targets = graph.nodes.values().filter(|n| {
-            crate::routing::endpoint_available(graph, n, direction)
-                && n.name == default_name
-                && !n.serial.is_empty()
-        });
-        let Some(target) = targets.next() else {
-            continue;
-        };
-        if targets.next().is_some() {
+        let pinned = mode == Mode::Override;
+        if pinned
+            && live
+            && links
+                .lookup(stream.id, dir)
+                .ok()
+                .flatten()
+                .is_some_and(|n| n.id == target.id && n.serial == target.serial)
+            && links.is_explicit(stream).unwrap_or(false)
+        {
             continue;
         }
-        let key = json!([
-            graph.generation,
+        let key = RouteKey(
+            &graph.generation,
             stream.id,
-            stream.serial,
-            app,
-            direction.name(),
-            "default",
+            &stream.serial,
+            &app,
+            dir.name(),
+            if pinned { "override" } else { "default" },
             target.id,
-            target.serial,
-            target.name
-        ])
-        .to_string();
+            &target.serial,
+            &target.name,
+            pinned.then_some(live),
+        );
         result.push(PlannedRoute {
-            key,
-            set: crate::routing::Set {
-                identity: crate::routing::identity(graph, stream),
-                target: crate::routing::identity(graph, target),
-                mode: crate::routing::Mode::Default,
+            key: serde_json::to_string(&key).unwrap(),
+            set: routing::Set {
+                identity: stream.identity(graph),
+                target: target.identity(graph),
+                mode,
             },
-            clear_pending: Some((app, direction.name().into())),
+            clear_pending: (!pinned).then(|| (app.clone(), dir.name().into())),
         });
     }
     result
@@ -257,6 +249,7 @@ pub fn routes(graph: &Graph, rules: &Value) -> Vec<PlannedRoute> {
 mod tests {
     use super::*;
     use crate::native::MetadataValue;
+    use serde_json::json;
     use std::collections::BTreeMap;
 
     #[test]

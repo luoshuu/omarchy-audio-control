@@ -1,5 +1,5 @@
 //! Output-group transactions. Combine sinks belong to the server, not this process.
-use crate::protocol::{Failure, Result};
+use crate::protocol::{Failure, ResExt, Result, fail, only, unknown};
 use crate::{
     native,
     pulse::Session,
@@ -24,22 +24,10 @@ pub struct Group {
     pub sink: String,
     pub members: Vec<String>,
 }
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Edit {
-    pub generation: String,
-    #[serde(default)]
-    pub id: String,
-    pub name: String,
-    pub members: Vec<String>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Delete {
-    pub generation: String,
-    pub id: String,
-}
+crate::params!(
+    pub Edit { pub generation: String, #[serde(default)] pub id: String, pub name: String, pub members: Vec<String> },
+    pub Delete { pub generation: String, pub id: String },
+);
 pub enum Change {
     Create(Edit),
     Update(Edit),
@@ -70,7 +58,7 @@ impl Group {
         }
         members.sort();
         members.dedup();
-        let name = storage::label(&json!(name), 48);
+        let name = storage::clean_label(&name, 48);
         if name.is_empty() || members.len() < 2 {
             return Err(invalid());
         }
@@ -100,10 +88,10 @@ pub fn apply(native: &native::Handle, storage: &Storage, change: Change) -> Resu
         Change::Reconcile => &graph.generation,
     };
     if !graph.ready || graph.generation != *generation {
-        return Err(Failure::new(
+        return fail(
             "stale_target",
             "Audio devices changed; refresh and try again",
-        ));
+        );
     }
     let before = storage.read(Kind::Rules)?;
     let mut groups: Vec<Group> =
@@ -116,41 +104,39 @@ pub fn apply(native: &native::Handle, storage: &Storage, change: Change) -> Resu
     if matches!(change, Change::Reconcile) {
         return server.reconcile(&groups);
     }
+    let find = |id: &str| {
+        groups
+            .iter()
+            .find(|g| g.id == id)
+            .cloned()
+            .ok_or_else(conflict)
+    };
     let (old, new) = match change {
-        Change::Create(params) => {
-            if !params.id.is_empty() || groups.len() >= 16 {
+        Change::Create(p) => {
+            if !p.id.is_empty() || groups.len() >= 16 {
                 return Err(invalid());
             }
             let mut bytes = [0; 8];
             std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
             let mut id = String::with_capacity(16);
-            for byte in bytes {
-                let _ = write!(id, "{byte:02x}");
+            for b in bytes {
+                let _ = write!(id, "{b:02x}");
             }
-            let new = Group::new(id, params.name, params.members)?;
+            let new = Group::new(id, p.name, p.members)?;
             if groups.iter().any(|g| g.id == new.id) || server.owned(&new)?.is_some() {
                 return Err(conflict());
             }
             (None, Some(new))
         }
-        Change::Update(params) => {
-            let old = groups
-                .iter()
-                .find(|g| g.id == params.id)
-                .cloned()
-                .ok_or_else(conflict)?;
-            let new = Group::new(params.id, params.name, params.members)?;
-            (Some(old), Some(new))
-        }
-        Change::Delete(params) => {
-            if !storage::group_id(&params.id) {
+        Change::Update(p) => (
+            Some(find(&p.id)?),
+            Some(Group::new(p.id, p.name, p.members)?),
+        ),
+        Change::Delete(p) => {
+            if !storage::group_id(&p.id) {
                 return Err(invalid());
             }
-            let old = groups
-                .iter()
-                .find(|g| g.id == params.id)
-                .cloned()
-                .ok_or_else(conflict)?;
+            let old = find(&p.id)?;
             if before["appRules"]
                 .as_array()
                 .unwrap()
@@ -176,16 +162,12 @@ pub fn apply(native: &native::Handle, storage: &Storage, change: Change) -> Resu
     let mismatch = previous
         .as_ref()
         .zip(new.as_ref())
-        .map(|(owned, new)| {
-            server
-                .destinations_match(owned, new)
-                .map(|matched| !matched)
-        })
+        .map(|(o, n)| server.destinations_match(o, n).map(|ok| !ok))
         .transpose()?
         .unwrap_or(false);
     let replacing = old
         .as_ref()
-        .is_some_and(|old| new.as_ref().is_none_or(|new| new.members != old.members))
+        .is_some_and(|o| new.as_ref().is_none_or(|n| n.members != o.members))
         || mismatch;
     if replacing {
         if let Some(old) = &old {
@@ -205,58 +187,43 @@ pub fn apply(native: &native::Handle, storage: &Storage, change: Change) -> Resu
         server.guard()?;
         storage.update(Kind::Rules, |rules| {
             if *rules != before {
-                return Err(Failure::new(
-                    "conflict",
-                    "Saved audio rules changed during the operation",
-                ));
+                return fail("conflict", "Saved audio rules changed during the operation");
             }
             rules["outputGroups"] = json!(groups);
             if new.is_none() {
                 let sink = &old.as_ref().unwrap().sink;
-                rules["devices"]["aliases"]
-                    .as_object_mut()
-                    .unwrap()
-                    .shift_remove(sink);
-                for key in ["favorites", "hidden"] {
-                    rules["devices"][key]
-                        .as_array_mut()
-                        .unwrap()
-                        .retain(|name| name != sink);
-                }
+                storage::retain_device_refs(rules, |name| name != sink);
             }
             Ok(())
         })?;
-        Ok(json!({"outcome":"applied", "id":id}))
+        Ok(json!({"outcome": "applied", "id": id}))
     })();
     match result {
         Ok(value) => Ok(value),
         Err(error) => {
             // Never guess after an unconfirmed module request or server restart.
+            let restore_err = "The output group changed and could not be fully restored";
             if error.outcome == "unknown" || server.guard().is_err() {
-                return Err(Failure::unknown(
-                    "The output group changed and could not be fully restored",
-                ));
+                return unknown(restore_err);
             }
-            let rollback = (|| {
+            let rollback = (|| -> Result<()> {
                 if created {
                     server.remove(new.as_ref().unwrap(), false)?;
                 }
                 if replacing {
-                    if let Some(prev_owned) = previous.as_ref() {
+                    if let Some(prev) = previous.as_ref() {
                         let mut restored = old.as_ref().unwrap().clone();
-                        if let Some(actual_members) = module_members(&prev_owned.argument) {
-                            restored.members = actual_members;
+                        if let Some(actual) = module_members(&prev.argument) {
+                            restored.members = actual;
                         }
                         server.ensure(&restored)?;
                         server.unmute_outputs(&restored)?;
                     }
                 }
-                Ok::<_, Failure>(())
+                Ok(())
             })();
             if rollback.is_err() {
-                Err(Failure::unknown(
-                    "The output group changed and could not be fully restored",
-                ))
+                unknown(restore_err)
             } else {
                 Err(error)
             }
@@ -269,7 +236,6 @@ struct Owned {
     module: u32,
     argument: String,
 }
-
 struct Server<'a> {
     pulse: Session,
     native: &'a native::Handle,
@@ -277,21 +243,18 @@ struct Server<'a> {
 }
 impl Server<'_> {
     fn guard(&self) -> Result<()> {
-        let graph = self.native.snapshot();
-        if graph.ready && graph.generation == self.generation {
+        let g = self.native.snapshot();
+        if g.ready && g.generation == self.generation {
             Ok(())
         } else {
-            Err(Failure::unknown(
-                "The audio server changed during the output group operation",
-            ))
+            unknown("The audio server changed during the output group operation")
         }
     }
     fn members_present(&mut self, group: &Group) -> Result<bool> {
         self.guard()?;
         let sinks = self.pulse.sinks()?;
         Ok(group.members.iter().all(|name| {
-            let mut matches = sinks.iter().filter(|s| s.name.as_deref() == Some(name));
-            matches.next().is_some_and(physical) && matches.next().is_none()
+            only(sinks.iter().filter(|s| s.name.as_deref() == Some(name))).is_some_and(physical)
         }))
     }
     fn require_members(&mut self, group: &Group) -> Result<()> {
@@ -303,8 +266,7 @@ impl Server<'_> {
     }
     fn owned(&mut self, group: &Group) -> Result<Option<Owned>> {
         self.guard()?;
-        let sinks = self.pulse.sinks()?;
-        let modules = self.pulse.modules()?;
+        let (sinks, modules) = (self.pulse.sinks()?, self.pulse.modules()?);
         let mut named = sinks
             .into_iter()
             .filter(|s| s.name.as_deref() == Some(&group.sink));
@@ -327,7 +289,7 @@ impl Server<'_> {
                     && sink
                         .proplist
                         .get_str("pulse.module.id")
-                        .and_then(|v| v.parse::<u32>().ok())
+                        .and_then(|v| v.parse().ok())
                         == sink.owner_module
                     && sink_owned(&sink, group) =>
             {
@@ -346,95 +308,73 @@ impl Server<'_> {
         }
         self.guard()?;
         let sinks = self.pulse.sinks()?;
-        let sink_names: BTreeMap<u32, &str> = sinks
+        let names: BTreeMap<u32, &str> = sinks
             .iter()
-            .filter_map(|sink| Some((sink.index, sink.name.as_deref()?)))
+            .filter_map(|s| Some((s.index, s.name.as_deref()?)))
             .collect();
         let inputs: Vec<_> = self
             .pulse
             .sink_inputs()?
             .into_iter()
-            .filter(|input| input.owner_module == Some(owned.module))
+            .filter(|i| i.owner_module == Some(owned.module))
             .collect();
         if inputs.len() != group.members.len() {
             return Ok(false);
         }
-        let actual: BTreeSet<String> = inputs
+        let actual: BTreeSet<&str> = inputs
             .iter()
-            .filter_map(|input| sink_names.get(&input.sink).map(|name| (*name).to_owned()))
+            .filter_map(|i| names.get(&i.sink).copied())
             .collect();
-        let expected: BTreeSet<String> = group.members.iter().cloned().collect();
+        let expected: BTreeSet<&str> = group.members.iter().map(String::as_str).collect();
         Ok(actual == expected)
     }
     fn ensure(&mut self, group: &Group) -> Result<bool> {
         self.require_members(group)?;
         if let Some(owned) = self.owned(group)? {
-            if self.destinations_match(&owned, group)? {
-                return Ok(false);
-            }
-            return Err(conflict());
+            return if self.destinations_match(&owned, group)? {
+                Ok(false)
+            } else {
+                Err(conflict())
+            };
         }
         self.guard()?;
         let module = self.pulse.load(&group.arguments())?;
         let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
+        while Instant::now() < deadline {
             if let Ok(Some(owned)) = self.owned(group) {
                 if owned.module == module && self.destinations_match(&owned, group).unwrap_or(false)
                 {
                     return Ok(true);
                 }
             }
-            if Instant::now() >= deadline {
-                break;
-            }
             std::thread::sleep(Duration::from_millis(25));
         }
         self.guard()?;
-        // The returned module handle is valid only on this uninterrupted connection.
         let modules = self
             .pulse
             .modules()
-            .map_err(|_| Failure::unknown("Could not verify ownership of the new output group"))?;
-        if modules
-            .iter()
-            .any(|m| m.index == module && module_owned(m.argument.as_deref().unwrap_or(""), group))
-        {
+            .map_unknown("Could not verify ownership of the new output group")?;
+        if let Some(m) = modules.iter().find(|m| m.index == module) {
+            if !module_owned(m.argument.as_deref().unwrap_or(""), group) {
+                return unknown("Could not verify ownership of the new output group");
+            }
             self.pulse.unload(module)?;
-            self.absent(group, module).map_err(|_| {
-                Failure::unknown("Could not verify cleanup of the new output group")
-            })?;
-        } else if modules.iter().any(|m| m.index == module) {
-            return Err(Failure::unknown(
-                "Could not verify ownership of the new output group",
-            ));
+            self.absent(group, module)
+                .map_unknown("Could not verify cleanup of the new output group")?;
         }
-        Err(Failure::new(
-            "group_failed",
-            "Could not create the output group",
-        ))
+        fail("group_failed", "Could not create the output group")
     }
     fn unmute_outputs(&mut self, group: &Group) -> Result<()> {
-        let module = self
-            .owned(group)?
-            .map(|owned| owned.module)
-            .ok_or_else(conflict)?;
-        // PipeWire can restore a previous mute on the combine module's
-        // playback streams even while the visible group sink is unmuted.
-        // Only touch streams owned by this group and aimed at its members.
+        let module = self.owned(group)?.map(|o| o.module).ok_or_else(conflict)?;
         for input in self.pulse.sink_inputs()? {
             if input.owner_module != Some(module) || !input.mute {
                 continue;
             }
             let target = input.proplist.get_str("target.object");
-            if !group
-                .members
-                .iter()
-                .any(|member| target.as_deref() == Some(member))
-            {
-                continue;
+            if group.members.iter().any(|m| target.as_deref() == Some(m)) {
+                self.guard()?;
+                self.pulse.unmute_sink_input(input.index)?;
             }
-            self.guard()?;
-            self.pulse.unmute_sink_input(input.index)?;
         }
         Ok(())
     }
@@ -451,17 +391,18 @@ impl Server<'_> {
         {
             return Err(conflict());
         }
-        if degraded {
-            if self.members_present(group)? {
-                return Err(conflict());
-            }
-        } else if self.pulse.in_use(&current.sink)? {
+        let blocked = if degraded {
+            self.members_present(group)?
+        } else {
+            self.pulse.in_use(&current.sink)?
+        };
+        if blocked {
             return Err(conflict());
         }
         self.guard()?;
         self.pulse.unload(owned.module)?;
         self.absent(group, owned.module)
-            .map_err(|_| Failure::unknown("Could not verify output group removal"))
+            .map_unknown("Could not verify output group removal")
     }
     fn absent(&mut self, group: &Group, module: u32) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(1);
@@ -477,59 +418,51 @@ impl Server<'_> {
                 return Ok(());
             }
             if Instant::now() >= deadline {
-                return Err(Failure::unknown("Could not verify output group removal"));
+                return unknown("Could not verify output group removal");
             }
             std::thread::sleep(Duration::from_millis(25));
         }
     }
+    fn restore_group(&mut self, group: &Group, pending: &mut Vec<String>) -> Result<()> {
+        if let Some(owned) = self.owned(group)? {
+            if self.destinations_match(&owned, group)? {
+                return self.unmute_outputs(group);
+            }
+            if self.pulse.in_use(&owned.sink)? {
+                pending.push(group.id.clone());
+                return Ok(());
+            }
+            self.remove(group, false)?;
+        }
+        self.ensure(group)?;
+        self.unmute_outputs(group)
+    }
     fn reconcile(&mut self, groups: &[Group]) -> Result<Value> {
-        let mut failed = false;
-        let mut pending = Vec::new();
+        let (mut failed, mut pending) = (false, Vec::new());
         for group in groups {
-            let result: Result<()> = if self.members_present(group)? {
-                match self.owned(group) {
-                    Ok(Some(owned)) => match self.destinations_match(&owned, group) {
-                        Ok(true) => self.unmute_outputs(group),
-                        Ok(false) => match self.pulse.in_use(&owned.sink) {
-                            Ok(true) => {
-                                pending.push(group.id.clone());
-                                Ok(())
-                            }
-                            Ok(false) => self
-                                .remove(group, false)
-                                .and_then(|()| self.ensure(group))
-                                .and_then(|_| self.unmute_outputs(group)),
-                            Err(error) => Err(error),
-                        },
-                        Err(error) => Err(error),
-                    },
-                    Ok(None) => self.ensure(group).and_then(|_| self.unmute_outputs(group)),
-                    Err(error) => Err(error),
-                }
-            } else {
+            let res: Result<()> = if !self.members_present(group)? {
                 self.remove(group, true)
+            } else {
+                self.restore_group(group, &mut pending)
             };
-            if let Err(error) = result {
-                if error.outcome == "unknown" {
-                    return Err(error);
+            if let Err(e) = res {
+                if e.outcome == "unknown" {
+                    return Err(e);
                 }
                 failed = true;
             }
         }
-        let ids: BTreeSet<_> = groups.iter().map(|g| g.id.as_str()).collect();
+        let ids: BTreeSet<&str> = groups.iter().map(|g| g.id.as_str()).collect();
         for sink in self.pulse.sinks()? {
             let Some(name) = sink.name.as_deref() else {
                 continue;
             };
             let Some(id) = name
                 .strip_prefix("omarchy_audio_group_")
-                .filter(|id| storage::group_id(id))
+                .filter(|id| storage::group_id(id) && !ids.contains(id))
             else {
                 continue;
             };
-            if ids.contains(id) {
-                continue;
-            }
             let group = Group {
                 id: id.into(),
                 sink: name.into(),
@@ -537,46 +470,39 @@ impl Server<'_> {
                 members: Vec::new(),
             };
             if sink_owned(&sink, &group) && self.owned(&group).is_ok_and(|s| s.is_some()) {
-                if let Err(error) = self.remove(&group, false) {
-                    if error.outcome == "unknown" {
-                        return Err(error);
+                if let Err(e) = self.remove(&group, false) {
+                    if e.outcome == "unknown" {
+                        return Err(e);
                     }
                 }
             }
         }
-        Ok(json!({
-            "outcome": if failed {
-                "partial"
-            } else if !pending.is_empty() {
-                "pending"
-            } else {
-                "applied"
-            },
-            "pendingGroups": pending,
-            "failed": failed
-        }))
+        let outcome = if failed {
+            "partial"
+        } else if !pending.is_empty() {
+            "pending"
+        } else {
+            "applied"
+        };
+        Ok(json!({"outcome": outcome, "pendingGroups": pending, "failed": failed}))
     }
 }
 
 fn module_members(arguments: &str) -> Option<Vec<String>> {
-    let mut matches = arguments.split_ascii_whitespace().filter_map(|word| {
-        word.trim_matches(['\'', '"'])
+    let value = only(arguments.split_ascii_whitespace().filter_map(|w| {
+        w.trim_matches(['\'', '"'])
             .strip_prefix("sinks=")
-            .map(|value| value.trim_matches(['\'', '"']))
-    });
-    let value = matches.next()?;
-    if matches.next().is_some() || value.is_empty() {
-        return None;
-    }
+            .map(|v| v.trim_matches(['\'', '"']))
+    }))
+    .filter(|v| !v.is_empty())?;
     let raw: Vec<&str> = value.split(',').collect();
-    let count = raw.len();
-    if !(2..=8).contains(&count) || raw.iter().any(|m| !storage::group_member(m)) {
+    if !(2..=8).contains(&raw.len()) || raw.iter().any(|m| !storage::group_member(m)) {
         return None;
     }
-    let mut members: Vec<String> = raw.into_iter().map(str::to_owned).collect();
+    let mut members: Vec<String> = raw.iter().map(|&s| s.to_owned()).collect();
     members.sort();
     members.dedup();
-    (members.len() == count).then_some(members)
+    (members.len() == raw.len()).then_some(members)
 }
 
 fn module_owned(arguments: &str, group: &Group) -> bool {
@@ -586,42 +512,51 @@ fn module_owned(arguments: &str, group: &Group) -> bool {
         format!("omarchy.audio.group.id={}", group.id),
     ]
     .iter()
-    .all(|expected| {
+    .all(|exp| {
         arguments
             .split_ascii_whitespace()
-            .any(|word| word.trim_matches(['\'', '"']) == expected)
+            .any(|w| w.trim_matches(['\'', '"']) == exp)
     })
 }
+pub(crate) fn owned_group_props(
+    id: &str,
+    owner: Option<&str>,
+    group_prop: Option<&str>,
+    virt: Option<&str>,
+    desc: Option<&str>,
+) -> bool {
+    let (owner, gp) = (owner.unwrap_or(""), group_prop.unwrap_or(""));
+    let is_virt = matches!(virt, Some("true" | "1"));
+    let fallback = owner.is_empty() && gp.is_empty() && desc == Some("Omarchy_Output_Group");
+    is_virt && ((owner == OWNER && gp == id) || fallback)
+}
+pub(crate) fn physical_props(
+    app_id: Option<&str>,
+    virt: Option<&str>,
+    dev_class: Option<&str>,
+    factory: Option<&str>,
+) -> bool {
+    app_id != Some(OWNER)
+        && !matches!(virt, Some("true" | "1"))
+        && !matches!(dev_class, Some("filter" | "monitor"))
+        && !matches!(factory, Some("support.null-audio-sink" | "filter-chain"))
+}
 fn sink_owned(sink: &SinkInfo<'_>, group: &Group) -> bool {
-    let owner = sink.proplist.get_str("application.id").unwrap_or_default();
-    let id = sink
-        .proplist
-        .get_str("omarchy.audio.group.id")
-        .unwrap_or_default();
-    (owner == OWNER
-        && id == group.id
-        && matches!(
-            sink.proplist.get_str("node.virtual").as_deref(),
-            Some("true" | "1")
-        ))
-        || (owner.is_empty()
-            && id.is_empty()
-            && sink.description.as_deref() == Some("Omarchy_Output_Group"))
+    owned_group_props(
+        &group.id,
+        sink.proplist.get_str("application.id").as_deref(),
+        sink.proplist.get_str("omarchy.audio.group.id").as_deref(),
+        sink.proplist.get_str("node.virtual").as_deref(),
+        sink.description.as_deref(),
+    )
 }
 fn physical(sink: &SinkInfo<'_>) -> bool {
-    sink.proplist.get_str("application.id").as_deref() != Some(OWNER)
-        && !matches!(
-            sink.proplist.get_str("node.virtual").as_deref(),
-            Some("true" | "1")
-        )
-        && !matches!(
-            sink.proplist.get_str("device.class").as_deref(),
-            Some("filter" | "monitor")
-        )
-        && !matches!(
-            sink.proplist.get_str("factory.name").as_deref(),
-            Some("support.null-audio-sink" | "filter-chain")
-        )
+    physical_props(
+        sink.proplist.get_str("application.id").as_deref(),
+        sink.proplist.get_str("node.virtual").as_deref(),
+        sink.proplist.get_str("device.class").as_deref(),
+        sink.proplist.get_str("factory.name").as_deref(),
+    )
 }
 
 #[cfg(test)]
@@ -667,5 +602,26 @@ mod tests {
         );
         assert!(module_members(&group.arguments().replace("sinks=a,b", "sinks=a,a")).is_none());
         assert!(module_members(&group.arguments().replace("sinks=a,b", "sinks=a")).is_none());
+        assert!(owned_group_props(
+            &group.id,
+            None,
+            None,
+            Some("true"),
+            Some("Omarchy_Output_Group")
+        ));
+        assert!(!owned_group_props(
+            &group.id,
+            None,
+            None,
+            None,
+            Some("Omarchy_Output_Group")
+        ));
+        assert!(!owned_group_props(
+            &group.id,
+            Some("untrusted.application"),
+            None,
+            Some("true"),
+            Some("Omarchy_Output_Group")
+        ));
     }
 }
