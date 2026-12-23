@@ -7,6 +7,17 @@ pub const MAX_FRAME_BYTES: usize = 256 * 1024;
 pub const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
 pub const SNAPSHOT_CHUNK_BYTES: usize = 32 * 1024;
 
+#[macro_export]
+macro_rules! params {
+    ($($vis:vis $name:ident { $($(#[$meta:meta])* $fvis:vis $field:ident : $ty:ty),* $(,)? }),* $(,)?) => {
+        $(
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            $vis struct $name { $($(#[$meta])* $fvis $field: $ty),* }
+        )*
+    };
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
@@ -17,7 +28,7 @@ pub struct Request {
     pub params: Value,
 }
 fn empty_params() -> Value {
-    serde_json::json!({})
+    Value::Object(Default::default())
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -46,7 +57,7 @@ impl Failure {
 }
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.message)
+        f.write_str(&self.message)
     }
 }
 impl std::error::Error for Failure {}
@@ -57,46 +68,84 @@ impl From<std::io::Error> for Failure {
 }
 pub type Result<T> = std::result::Result<T, Failure>;
 
+pub fn fail<T>(code: &str, message: impl Into<String>) -> Result<T> {
+    Err(Failure::new(code, message))
+}
+pub fn unknown<T>(message: impl Into<String>) -> Result<T> {
+    Err(Failure::unknown(message))
+}
+
+pub(crate) trait OptExt<T> {
+    fn or_fail(self, code: &str, msg: &str) -> Result<T>;
+    fn or_unknown(self, msg: &str) -> Result<T>;
+}
+impl<T> OptExt<T> for Option<T> {
+    fn or_fail(self, code: &str, msg: &str) -> Result<T> {
+        self.ok_or_else(|| Failure::new(code, msg))
+    }
+    fn or_unknown(self, msg: &str) -> Result<T> {
+        self.ok_or_else(|| Failure::unknown(msg))
+    }
+}
+pub(crate) trait ResExt<T> {
+    fn map_fail(self, code: &str, msg: &str) -> Result<T>;
+    fn map_unknown(self, msg: &str) -> Result<T>;
+}
+impl<T, E> ResExt<T> for std::result::Result<T, E> {
+    fn map_fail(self, code: &str, msg: &str) -> Result<T> {
+        self.map_err(|_| Failure::new(code, msg))
+    }
+    fn map_unknown(self, msg: &str) -> Result<T> {
+        self.map_err(|_| Failure::unknown(msg))
+    }
+}
+pub(crate) trait FailExt<T> {
+    fn to_unknown(self) -> Result<T>;
+}
+impl<T> FailExt<T> for Result<T> {
+    fn to_unknown(self) -> Result<T> {
+        self.map_err(|e| Failure::unknown(e.message))
+    }
+}
+pub(crate) fn only<T>(mut iter: impl Iterator<Item = T>) -> Option<T> {
+    let first = iter.next()?;
+    iter.next().is_none().then_some(first)
+}
+
 impl Request {
     pub fn decode(frame: &[u8]) -> Result<Self> {
-        let request: Self = serde_json::from_slice(frame)
-            .map_err(|_| Failure::new("invalid_request", "Expected a control request object"))?;
-        if request.version != PROTOCOL_VERSION {
-            return Err(Failure::new(
-                "unsupported_version",
-                "Unsupported protocol version",
-            ));
+        let req: Self = serde_json::from_slice(frame)
+            .map_fail("invalid_request", "Expected a control request object")?;
+        if req.version != PROTOCOL_VERSION {
+            return fail("unsupported_version", "Unsupported protocol version");
         }
-        if request.id.is_empty()
-            || request.id.len() > 128
-            || !request
+        if req.id.is_empty()
+            || req.id.len() > 128
+            || !req
                 .id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-_:.".contains(&b))
         {
-            return Err(Failure::new(
+            return fail(
                 "invalid_request",
                 "Request id must be a short ASCII identifier",
-            ));
+            );
         }
-        if request.method.is_empty()
-            || request.method.len() > 128
-            || !request
+        if req.method.is_empty()
+            || req.method.len() > 128
+            || !req
                 .method
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b"._".contains(&b))
-            || !request.params.is_object()
+            || !req.params.is_object()
         {
-            return Err(Failure::new(
-                "invalid_request",
-                "Invalid method or parameters",
-            ));
+            return fail("invalid_request", "Invalid method or parameters");
         }
-        Ok(request)
+        Ok(req)
     }
     pub fn params<T: serde::de::DeserializeOwned>(&self) -> Result<T> {
         serde_json::from_value(self.params.clone())
-            .map_err(|_| Failure::new("invalid_params", "Invalid command parameters"))
+            .map_fail("invalid_params", "Invalid command parameters")
     }
 }
 
@@ -111,48 +160,57 @@ pub struct Response<'a> {
 }
 impl<'a> Response<'a> {
     pub fn new(id: Option<&'a str>, result: Result<Value>) -> Self {
-        match result {
-            Ok(value) => Self {
-                version: PROTOCOL_VERSION,
-                id,
-                result: Some(value),
-                error: None,
-            },
-            Err(error) => Self {
-                version: PROTOCOL_VERSION,
-                id,
-                result: None,
-                error: Some(error),
-            },
+        let (result, error) = match result {
+            Ok(v) => (Some(v), None),
+            Err(e) => (None, Some(e)),
+        };
+        Self {
+            version: PROTOCOL_VERSION,
+            id,
+            result,
+            error,
         }
     }
 }
 
 /// ASCII output lets QML bound raw chunks without corrupting UTF-8 split across
 /// socket reads. JSON.parse restores escaped Unicode, including surrogate pairs.
-/// The frame byte limit includes the final newline.
 pub fn encode(value: &impl Serialize) -> Result<String> {
-    let json = serde_json::to_string(value)
-        .map_err(|_| Failure::new("encoding_error", "Could not encode a response"))?;
-    // Most snapshots are already ASCII; keep the serialization buffer instead
-    // of allocating and copying a second complete state document.
-    if json.is_ascii() {
-        return Ok(json);
-    }
-    let mut ascii = String::with_capacity(json.len());
-    for ch in json.chars() {
-        if ch.is_ascii() {
-            ascii.push(ch);
-        } else {
-            use std::fmt::Write;
-            let mut buffer = [0; 2];
-            for unit in ch.encode_utf16(&mut buffer) {
-                write!(ascii, "\\u{unit:04x}").expect("writing into a String");
-            }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let raw =
+        serde_json::to_string(value).map_fail("encoding_error", "Could not encode a response")?;
+    let bytes = raw.as_bytes();
+    let Some(mut i) = bytes.iter().position(|&b| b >= 0x80) else {
+        return Ok(raw);
+    };
+    let mut out = Vec::with_capacity(bytes.len() + 64);
+    let mut copied = 0;
+    let mut units = [0u16; 2];
+    while i < bytes.len() {
+        out.extend_from_slice(&bytes[copied..i]);
+        let ch = raw[i..].chars().next().unwrap();
+        for &mut u in ch.encode_utf16(&mut units) {
+            out.extend_from_slice(&[
+                b'\\',
+                b'u',
+                HEX[((u >> 12) & 0xf) as usize],
+                HEX[((u >> 8) & 0xf) as usize],
+                HEX[((u >> 4) & 0xf) as usize],
+                HEX[(u & 0xf) as usize],
+            ]);
+        }
+        i += ch.len_utf8();
+        copied = i;
+        match bytes[i..].iter().position(|&b| b >= 0x80) {
+            Some(rel) => i += rel,
+            None => break,
         }
     }
-    Ok(ascii)
+    out.extend_from_slice(&bytes[copied..]);
+    // SAFETY: `out` consists exclusively of ASCII slices and `\uXXXX` escapes.
+    Ok(unsafe { String::from_utf8_unchecked(out) })
 }
+
 pub fn event(name: &str, data: Value) -> Value {
     serde_json::json!({"version": PROTOCOL_VERSION, "event": name, "data": data})
 }

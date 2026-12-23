@@ -1,9 +1,11 @@
 //! Whole-scene orchestration. The caller holds both the service transaction
 //! barrier and the companion-compatible lock until verification completes.
-use crate::native::{self, AudioPatch, Graph, Handle, Identity, Node};
-use crate::protocol::{Failure, Result};
+use crate::files;
+use crate::groups::{self, Change};
+use crate::native::{self, AudioPatch, Graph, Handle, Node};
+use crate::protocol::{Failure, OptExt, ResExt, Result, fail, only, unknown};
 use crate::routing::{self, Direction};
-use crate::storage::normalize_scene;
+use crate::storage::{self, Storage, normalize_scene};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -16,16 +18,16 @@ enum StepOutcome {
 
 fn eligible(node: &Node, direction: &str) -> bool {
     let name = node.name.to_ascii_lowercase();
-    let has_direction = if direction == "output" {
-        routing::class(node) == "Audio/Sink"
+    let dir_ok = if direction == "output" {
+        node.class() == "Audio/Sink" && !node.state.is_empty() && !node.is_fallback_output()
     } else {
         routing::endpoint_direction(node) == Some(Direction::Recording)
     };
-    has_direction
+    dir_ok
         && !node.serial.is_empty()
         && !node.audio.volumes.is_empty()
         && name != "quickshell"
-        && !name.ends_with(".monitor")
+        && !node.is_monitor_endpoint()
         && ![
             "omarchy_audio_test",
             "omarchy_speaker_tuning",
@@ -33,110 +35,65 @@ fn eligible(node: &Node, direction: &str) -> bool {
             "output.omarchy_audio_group_",
         ]
         .iter()
-        .any(|prefix| name.starts_with(prefix))
-        && node
-            .properties
-            .get("application.id")
-            .is_none_or(|id| id != "ssupt.audio-control")
-        && node
-            .properties
-            .get("device.class")
-            .is_none_or(|value| !value.eq_ignore_ascii_case("monitor"))
+        .any(|p| name.starts_with(p))
+        && !node.prop_eq("application.id", "ssupt.audio-control")
 }
 fn resolve<'a>(graph: &'a Graph, direction: &str, name: &str) -> Option<&'a Node> {
-    if !graph.ready {
-        return None;
-    }
-    let mut matches = graph.nodes.values().filter(|node| {
-        node.name == name
-            && eligible(node, direction)
-            && native::catalog::input_available(graph, node)
-    });
-    let node = matches.next()?;
-    if matches.next().is_some() {
-        None
-    } else {
-        Some(node)
-    }
+    graph.ready.then(|| {
+        only(graph.nodes.values().filter(|n| {
+            n.name == name && eligible(n, direction) && native::catalog::input_available(graph, n)
+        }))
+    })?
 }
 fn physical_group_member(node: &Node) -> bool {
-    crate::routing::endpoint_direction(node) == Some(crate::routing::Direction::Playback)
-        && !crate::storage::group_sink(&node.name)
-        && node
-            .properties
-            .get("application.id")
-            .is_none_or(|v| v != "ssupt.audio-control")
-        && !node
-            .properties
-            .get("node.virtual")
-            .is_some_and(|v| matches!(v.as_str(), "true" | "1"))
-        && !node
-            .properties
-            .get("device.class")
-            .is_some_and(|v| matches!(v.as_str(), "filter" | "monitor"))
-        && !node
-            .properties
-            .get("factory.name")
-            .is_some_and(|v| matches!(v.as_str(), "support.null-audio-sink" | "filter-chain"))
+    routing::endpoint_direction(node) == Some(Direction::Playback)
+        && !storage::group_sink(&node.name)
+        && groups::physical_props(
+            node.prop("application.id"),
+            node.prop("node.virtual"),
+            node.prop("device.class"),
+            node.prop("factory.name"),
+        )
 }
 fn group_members_ready(graph: &Graph, id: &str, sink_name: &str, rules: Option<&Value>) -> bool {
-    let Some(rules) = rules else {
-        return false;
-    };
-    let Some(group) = rules["outputGroups"].as_array().and_then(|groups| {
-        groups
-            .iter()
-            .find(|g| g["id"] == id && g["sink"] == sink_name)
-    }) else {
-        return false;
-    };
-    let Some(members) = group["members"].as_array().filter(|m| m.len() >= 2) else {
+    let Some(members) = rules
+        .and_then(|r| r["outputGroups"].as_array())
+        .and_then(|gs| gs.iter().find(|g| g["id"] == id && g["sink"] == sink_name))
+        .and_then(|g| g["members"].as_array())
+        .filter(|m| m.len() >= 2)
+    else {
         return false;
     };
     members.iter().all(|member| {
-        let Some(member_name) = member.as_str() else {
-            return false;
-        };
-        let mut matches = graph
-            .nodes
-            .values()
-            .filter(|n| n.name == member_name && physical_group_member(n));
-        matches.next().is_some() && matches.next().is_none()
+        member.as_str().is_some_and(|name| {
+            only(
+                graph
+                    .nodes
+                    .values()
+                    .filter(|n| n.name == name && physical_group_member(n)),
+            )
+            .is_some()
+        })
     })
 }
 fn owned_group_available(graph: &Graph, node: &Node, rules: Option<&Value>) -> bool {
     let Some(id) = node
         .name
         .strip_prefix("omarchy_audio_group_")
-        .filter(|id| crate::storage::group_id(id))
+        .filter(|id| storage::group_id(id))
     else {
         return false;
     };
-    let owner = node
-        .properties
-        .get("application.id")
-        .map(String::as_str)
-        .unwrap_or("");
-    let group_prop = node
-        .properties
-        .get("omarchy.audio.group.id")
-        .map(String::as_str)
-        .unwrap_or("");
-    let description = node
-        .properties
-        .get("node.description")
-        .or_else(|| node.properties.get("device.description"))
-        .map(String::as_str);
-    let virtual_node = node
-        .properties
-        .get("node.virtual")
-        .is_some_and(|v| matches!(v.as_str(), "true" | "1"));
-    let owned = virtual_node
-        && ((owner == "ssupt.audio-control" && group_prop == id)
-            || (owner.is_empty()
-                && group_prop.is_empty()
-                && description == Some("Omarchy_Output_Group")));
-    owned && group_members_ready(graph, id, &node.name, rules)
+    let desc = node
+        .prop("node.description")
+        .or_else(|| node.prop("device.description"));
+    groups::owned_group_props(
+        id,
+        node.prop("application.id"),
+        node.prop("omarchy.audio.group.id"),
+        node.prop("node.virtual"),
+        desc,
+    ) && group_members_ready(graph, id, &node.name, rules)
 }
 fn resolve_default<'a>(
     graph: &'a Graph,
@@ -148,41 +105,16 @@ fn resolve_default<'a>(
         return None;
     }
     let dir = match direction {
-        "output" => crate::routing::Direction::Playback,
-        "input" => crate::routing::Direction::Recording,
+        "output" => Direction::Playback,
+        "input" => Direction::Recording,
         _ => return None,
     };
-    let mut matches = graph.nodes.values().filter(|node| node.name == name);
-    let node = matches.next()?;
-    if matches.next().is_some() {
-        return None;
-    }
-    crate::routing::endpoint(graph, &identity(graph, node), dir).ok()?;
-    if crate::storage::group_sink(&node.name) && !owned_group_available(graph, node, rules) {
+    let node = only(graph.nodes.values().filter(|n| n.name == name))?;
+    routing::endpoint(graph, &node.identity(graph), dir).ok()?;
+    if storage::group_sink(&node.name) && !owned_group_available(graph, node, rules) {
         return None;
     }
     Some(node)
-}
-fn identity(graph: &Graph, node: &Node) -> Identity {
-    Identity {
-        generation: graph.generation.clone(),
-        id: node.id,
-        serial: node.serial.clone(),
-    }
-}
-fn stereo(node: &Node) -> Option<(usize, usize)> {
-    let left = node.audio.channels.iter().position(|c| *c == 3);
-    let right = node.audio.channels.iter().position(|c| *c == 4);
-    match (left, right) {
-        (Some(l), Some(r)) if l < node.audio.volumes.len() && r < node.audio.volumes.len() => {
-            Some((l, r))
-        }
-        _ if node.audio.volumes.len() == 2 => Some((0, 1)),
-        _ => None,
-    }
-}
-fn peak(values: &[f64]) -> f64 {
-    values.iter().copied().fold(0.0, f64::max)
 }
 fn close(a: &[f64], b: &[f64]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.015)
@@ -190,25 +122,9 @@ fn close(a: &[f64], b: &[f64]) -> bool {
 fn text<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or("")
 }
-fn default_name(graph: &Graph, direction: &str) -> String {
-    let key = if direction == "input" {
-        "default.audio.source"
-    } else {
-        "default.audio.sink"
-    };
-    graph
-        .metadata
-        .get("default")
-        .into_iter()
-        .flat_map(|values| values.values())
-        .find(|value| value.subject == 0 && value.key == key)
-        .and_then(|value| serde_json::from_str::<Value>(&value.value).ok())
-        .and_then(|value| value["name"].as_str().map(str::to_owned))
-        .unwrap_or_default()
-}
 
 fn capture_device(graph: &Graph, node: &Node, overdrive: bool) -> Option<Value> {
-    let (direction, muted) = if routing::class(node) == "Audio/Sink" {
+    let (direction, muted) = if node.class() == "Audio/Sink" {
         ("output", false)
     } else {
         ("input", node.audio.muted?)
@@ -216,7 +132,8 @@ fn capture_device(graph: &Graph, node: &Node, overdrive: bool) -> Option<Value> 
     if resolve(graph, direction, &node.name)?.id != node.id {
         return None;
     }
-    let balance = stereo(node)
+    let balance = node
+        .stereo()
         .map(|(l, r)| {
             let (l, r) = (node.audio.volumes[l], node.audio.volumes[r]);
             if l.max(r) == 0.0 {
@@ -231,8 +148,11 @@ fn capture_device(graph: &Graph, node: &Node, overdrive: bool) -> Option<Value> 
     } else {
         1.5
     };
-    Some(json!({"name": node.name, "direction": direction,
-        "volume": peak(&node.audio.volumes).min(limit), "muted": muted, "balance": balance}))
+    let peak = node.audio.volumes.iter().copied().fold(0.0_f64, f64::max);
+    Some(json!({
+        "name": node.name, "direction": direction, "volume": peak.min(limit),
+        "muted": muted, "balance": balance
+    }))
 }
 
 pub fn capture(
@@ -243,336 +163,253 @@ pub fn capture(
 ) -> Result<Value> {
     let graph = native.snapshot();
     if !native::catalog::ready(&graph) {
-        return Err(Failure::new("busy", "Audio device information is updating"));
+        return fail("busy", "Audio device information is updating");
     }
     let (profiles, ports) = native::catalog::snapshot(&graph);
     let devices: Vec<_> = graph
         .nodes
         .values()
-        .filter_map(|node| capture_device(&graph, node, overdrive))
+        .filter_map(|n| capture_device(&graph, n, overdrive))
         .take(64)
         .collect();
-    let ports: Vec<_> = ports.as_array().ok_or_else(|| Failure::new("capture_failed", "Invalid port list"))?.iter()
-        .map(|p| json!({"direction":p["direction"], "endpoint":p["endpoint"], "value":p["activePort"]})).collect();
+    let ports: Vec<_> = ports
+        .as_array()
+        .or_fail("capture_failed", "Invalid port list")?
+        .iter()
+        .map(|p| json!({"direction": p["direction"], "endpoint": p["endpoint"], "value": p["activePort"]}))
+        .collect();
     let profiles: Vec<_> = profiles
         .as_array()
-        .ok_or_else(|| Failure::new("capture_failed", "Invalid profile list"))?
+        .or_fail("capture_failed", "Invalid profile list")?
         .iter()
-        .map(|p| json!({"card":p["name"], "profile":p["activeProfile"]}))
+        .map(|p| json!({"card": p["name"], "profile": p["activeProfile"]}))
         .collect();
     let mut defaults = json!({});
-    for direction in ["output", "input"] {
-        let name = default_name(&graph, direction);
-        defaults[direction] = json!(
-            if resolve_default(&graph, direction, &name, rules).is_some() {
-                name
+    for (dir_name, dir) in [
+        ("output", Direction::Playback),
+        ("input", Direction::Recording),
+    ] {
+        let def = routing::default_name(&graph, dir).unwrap_or_default();
+        defaults[dir_name] = json!(
+            if resolve_default(&graph, dir_name, &def, rules).is_some() {
+                def
             } else {
                 String::new()
             }
         );
     }
-    normalize_scene(&json!({"name":name,"defaults":defaults,"devices":devices,"ports":ports,"profiles":profiles}))
-        .ok_or_else(|| Failure::new("invalid_params", "A scene name is required"))
+    normalize_scene(&json!({"name": name, "defaults": defaults, "devices": devices, "ports": ports, "profiles": profiles}))
+        .or_fail("invalid_params", "A scene name is required")
 }
 
 pub async fn apply(
     native: &Handle,
-    storage: Option<&crate::storage::Storage>,
+    storage: Option<&Storage>,
     rules: Option<&Value>,
     raw: &Value,
     overdrive: bool,
     group_reconcile: &mut Option<Result<Value>>,
 ) -> Result<Value> {
-    let scene =
-        normalize_scene(raw).ok_or_else(|| Failure::new("invalid_params", "Invalid scene"))?;
-    let mut result =
-        json!({"name":scene["name"], "applied":0, "skipped":[], "errors":[], "outcome":"applied"});
+    let scene = normalize_scene(raw).or_fail("invalid_params", "Invalid scene")?;
+    let (mut applied, mut skipped, mut errors) = (0u32, Vec::new(), Vec::new());
+    let mut outcome = "applied";
     let started = Instant::now();
-    for domain in ["profiles", "ports", "devices", "defaults"] {
-        let defaults =
-            ["output", "input"].map(|d| json!({"direction":d,"name":scene["defaults"][d]}));
-        let steps = if domain == "defaults" {
-            defaults.as_slice()
-        } else {
-            scene[domain].as_array().unwrap().as_slice()
-        };
+    let defaults =
+        ["output", "input"].map(|d| json!({"direction": d, "name": scene["defaults"][d]}));
+    'scene: for (domain, name_key) in [
+        ("profiles", "card"),
+        ("ports", "endpoint"),
+        ("devices", "name"),
+        ("defaults", "name"),
+    ] {
+        let steps = scene[domain]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&defaults);
         for step in steps {
             if started.elapsed() > Duration::from_secs(75) {
-                result["errors"].as_array_mut().unwrap().push(json!(
-                    "Scene deadline reached; remaining steps were not started"
-                ));
-                result["outcome"] = json!("partial");
-                return Ok(result);
+                errors.push("Scene deadline reached; remaining steps were not started".into());
+                break 'scene;
             }
-            let name = match domain {
-                "profiles" => text(step, "card"),
-                "ports" => text(step, "endpoint"),
-                _ => text(step, "name"),
-            };
+            let name = text(step, name_key);
             if name.is_empty() {
                 continue;
             }
-            let change: Result<StepOutcome> = if domain == "devices" {
-                device(native, step, overdrive).await
-            } else if domain == "profiles" {
-                let graph = native.snapshot();
-                if let Some(identity) = native::catalog::profile_identity(&graph, name) {
-                    crate::profiles::select(native, storage, identity, text(step, "profile"))
-                        .await
-                        .map(|value| {
-                            if value["outcome"] == "persistence_failed" {
-                                StepOutcome::PersistenceFailed
-                            } else {
-                                StepOutcome::Applied
-                            }
-                        })
-                        .or_else(|error| {
-                            if error.code == "unavailable" {
-                                Ok(StepOutcome::Skipped)
-                            } else {
-                                Err(error)
-                            }
-                        })
-                } else {
+            let skip_unavail = |e: Failure| {
+                if e.code == "unavailable" {
                     Ok(StepOutcome::Skipped)
+                } else {
+                    Err(e)
                 }
-            } else if domain == "ports" {
-                let graph = native.snapshot();
-                if let Some(identity) =
-                    native::catalog::port_identity(&graph, text(step, "direction"), name)
-                {
-                    native
-                        .select_port(identity, text(step, "value"))
+            };
+            let outcome_of = |v: Value| {
+                if v["outcome"] == "persistence_failed" {
+                    StepOutcome::PersistenceFailed
+                } else {
+                    StepOutcome::Applied
+                }
+            };
+            let change: Result<StepOutcome> = match domain {
+                "devices" => device(native, step, overdrive).await,
+                "profiles" => match native::catalog::profile_identity(&native.snapshot(), name) {
+                    Some(id) => crate::profiles::select(native, storage, id, text(step, "profile"))
+                        .await
+                        .map(outcome_of)
+                        .or_else(skip_unavail),
+                    None => Ok(StepOutcome::Skipped),
+                },
+                "ports" => match native::catalog::port_identity(
+                    &native.snapshot(),
+                    text(step, "direction"),
+                    name,
+                ) {
+                    Some(id) => native
+                        .select_port(id, text(step, "value"))
                         .await
                         .map(|()| StepOutcome::Applied)
-                        .or_else(|error| {
-                            if error.code == "unavailable" {
-                                Ok(StepOutcome::Skipped)
-                            } else {
-                                Err(error)
-                            }
-                        })
-                } else {
-                    Ok(StepOutcome::Skipped)
-                }
-            } else {
-                let direction = text(step, "direction");
-                let mut graph = native.snapshot();
-                if direction == "output"
-                    && resolve_default(&graph, direction, name, rules).is_none()
-                    && started.elapsed() <= Duration::from_secs(70)
-                {
-                    if let (Some(storage), Some(group_id)) = (
-                        storage,
-                        name.strip_prefix("omarchy_audio_group_")
-                            .filter(|id| crate::storage::group_id(id)),
-                    ) {
-                        if group_members_ready(&graph, group_id, name, rules) {
-                            let native_for_reconcile = native.clone();
-                            let storage_for_reconcile = storage.clone();
-                            let reconciled = tokio::task::spawn_blocking(move || {
-                                crate::groups::apply(
-                                    &native_for_reconcile,
-                                    &storage_for_reconcile,
-                                    crate::groups::Change::Reconcile,
-                                )
-                            })
-                            .await
-                            .unwrap_or_else(|_| {
-                                Err(Failure::new(
-                                    "internal_error",
+                        .or_else(skip_unavail),
+                    None => Ok(StepOutcome::Skipped),
+                },
+                _ => {
+                    let direction = text(step, "direction");
+                    let mut graph = native.snapshot();
+                    if direction == "output"
+                        && resolve_default(&graph, direction, name, rules).is_none()
+                        && started.elapsed() <= Duration::from_secs(70)
+                    {
+                        if let (Some(store), Some(gid)) = (
+                            storage,
+                            name.strip_prefix("omarchy_audio_group_")
+                                .filter(|id| storage::group_id(id)),
+                        ) {
+                            if group_members_ready(&graph, gid, name, rules) {
+                                let (n, s) = (native.clone(), store.clone());
+                                let rec = files::blocking(
                                     "Output group reconcile stopped unexpectedly",
-                                ))
-                            });
-                            let ok = reconciled.is_ok();
-                            *group_reconcile = Some(reconciled);
-                            if ok {
-                                let mut state = native.subscribe();
-                                let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                                    loop {
-                                        if resolve_default(
-                                            &state.borrow_and_update(),
-                                            direction,
-                                            name,
-                                            rules,
-                                        )
-                                        .is_some()
-                                        {
-                                            break;
-                                        }
-                                        if state.changed().await.is_err() {
-                                            break;
-                                        }
-                                    }
-                                })
+                                    false,
+                                    move || groups::apply(&n, &s, Change::Reconcile),
+                                )
                                 .await;
-                                graph = native.snapshot();
+                                let ok = rec.is_ok();
+                                *group_reconcile = Some(rec);
+                                if ok {
+                                    let _ = native
+                                        .wait_graph(Duration::from_secs(2), "", "", |g| {
+                                            Ok(resolve_default(g, direction, name, rules)
+                                                .map(|_| ()))
+                                        })
+                                        .await;
+                                    graph = native.snapshot();
+                                }
                             }
                         }
                     }
-                }
-                let Some(node) = resolve_default(&graph, direction, name, rules) else {
-                    result["skipped"].as_array_mut().unwrap().push(json!(name));
-                    continue;
-                };
-                crate::defaults::select(
-                    native,
-                    storage,
-                    crate::defaults::Set {
-                        identity: identity(&graph, node),
-                        previous: None,
-                    },
-                )
-                .await
-                .map(|value| {
-                    if value["outcome"] == "persistence_failed" {
-                        StepOutcome::PersistenceFailed
-                    } else {
-                        StepOutcome::Applied
+                    match resolve_default(&graph, direction, name, rules) {
+                        None => Ok(StepOutcome::Skipped),
+                        Some(node) => crate::defaults::select(
+                            native,
+                            storage,
+                            crate::defaults::Set {
+                                identity: node.identity(&graph),
+                                previous: None,
+                            },
+                        )
+                        .await
+                        .map(outcome_of),
                     }
-                })
+                }
             };
             match change {
-                Ok(StepOutcome::Applied) => {
-                    result["applied"] = json!(result["applied"].as_u64().unwrap() + 1)
-                }
-                Ok(StepOutcome::Skipped) => {
-                    result["skipped"].as_array_mut().unwrap().push(json!(name))
-                }
+                Ok(StepOutcome::Applied) => applied += 1,
+                Ok(StepOutcome::Skipped) => skipped.push(name),
                 Ok(StepOutcome::PersistenceFailed) => {
-                    result["applied"] = json!(result["applied"].as_u64().unwrap() + 1);
-                    result["errors"]
-                        .as_array_mut()
-                        .unwrap()
-                        .push(json!(format!("{name}: preference could not be saved")));
+                    applied += 1;
+                    errors.push(format!("{name}: preference could not be saved"));
                 }
-                Ok(StepOutcome::Restored) => {
-                    result["errors"]
-                        .as_array_mut()
-                        .unwrap()
-                        .push(json!(format!("{name}: change was restored")));
-                }
+                Ok(StepOutcome::Restored) => errors.push(format!("{name}: change was restored")),
                 Err(error) => {
-                    result["errors"]
-                        .as_array_mut()
-                        .unwrap()
-                        .push(json!(format!("{name}: change could not be verified")));
+                    errors.push(format!("{name}: change could not be verified"));
                     if error.outcome == "unknown" {
-                        result["outcome"] = json!("unknown");
-                        return Ok(result);
+                        outcome = "unknown";
+                        break 'scene;
                     }
                 }
             }
         }
     }
-    if !result["errors"].as_array().unwrap().is_empty() {
-        result["outcome"] = json!("partial");
+    if outcome == "applied" && !errors.is_empty() {
+        outcome = "partial";
     }
-    Ok(result)
+    Ok(
+        json!({"name":scene["name"],"applied":applied,"skipped":skipped,"errors":errors,"outcome":outcome}),
+    )
 }
+
 fn device_step_plan(node: &Node, step: &Value, overdrive: bool) -> Result<(Vec<f64>, bool, bool)> {
-    let Some(original_muted) = node.audio.muted else {
-        return Err(Failure::new(
-            "not_applied",
-            "Audio device mute state is unavailable",
-        ));
+    let original_muted = node
+        .audio
+        .muted
+        .or_fail("not_applied", "Audio device mute state is unavailable")?;
+    let limit = if text(step, "direction") == "output" && !overdrive {
+        1.0
+    } else {
+        1.5
     };
-    let volume = step["volume"].as_f64().unwrap().min(
-        if text(step, "direction") == "output" && !overdrive {
-            1.0
-        } else {
-            1.5
-        },
-    );
-    let mut levels = vec![volume; node.audio.volumes.len()];
-    if let Some((left, right)) = stereo(node) {
-        let balance = step["balance"].as_f64().unwrap();
-        levels[left] *= if balance > 0.0 { 1.0 - balance } else { 1.0 };
-        levels[right] *= if balance < 0.0 { 1.0 + balance } else { 1.0 };
-    }
+    let mut levels = vec![step["volume"].as_f64().unwrap().min(limit); node.audio.volumes.len()];
+    node.apply_balance(&mut levels, step["balance"].as_f64().unwrap());
     let muted =
         text(step, "direction") == "input" && step.get("muted") != Some(&Value::Bool(false));
     Ok((levels, muted, original_muted))
 }
+
+async fn apply_levels(
+    native: &Handle,
+    id: &native::Identity,
+    vols: Vec<f64>,
+    muted: bool,
+) -> Result<()> {
+    native.patch(id.clone(), AudioPatch::levels(vols)).await?;
+    native
+        .patch(id.clone(), AudioPatch::mute(Some(muted)))
+        .await
+}
+
 async fn device(native: &Handle, step: &Value, overdrive: bool) -> Result<StepOutcome> {
-    let direction = text(step, "direction");
-    let name = text(step, "name");
-    let (graph, node) = {
-        let graph = native.snapshot();
-        match resolve(&graph, direction, name) {
-            None => return Ok(StepOutcome::Skipped),
-            Some(node) if node.audio.muted.is_some() => (graph.clone(), node.clone()),
-            Some(_) => {
-                // Defer briefly if a preceding profile/port step is still populating mute state.
-                let mut state = native.subscribe();
-                let settled = tokio::time::timeout(std::time::Duration::from_millis(500), async {
-                    loop {
-                        let current = state.borrow_and_update().clone();
-                        match resolve(&current, direction, name) {
-                            None => return Ok(None),
-                            Some(node) if node.audio.muted.is_some() => {
-                                return Ok(Some((current.clone(), node.clone())));
-                            }
-                            Some(_) => (),
-                        }
-                        if state.changed().await.is_err() {
-                            return Err(Failure::unknown(
-                                "PipeWire disconnected while waiting for device mute state",
-                            ));
-                        }
-                    }
-                })
-                .await;
-                match settled {
-                    Ok(Ok(Some(pair))) => pair,
-                    Ok(Ok(None)) => return Ok(StepOutcome::Skipped),
-                    Ok(Err(error)) => return Err(error),
-                    Err(_) => {
-                        return Err(Failure::new(
-                            "not_applied",
-                            "Audio device mute state is unavailable",
-                        ));
-                    }
-                }
-            }
+    let (direction, name) = (text(step, "direction"), text(step, "name"));
+    let (id, node) = match native
+        .wait_graph(
+            Duration::from_millis(500),
+            "Audio device mute state is unavailable",
+            "PipeWire disconnected while waiting for device mute state",
+            |g| match resolve(g, direction, name) {
+                None => Ok(Some(None)),
+                Some(n) if n.audio.muted.is_some() => Ok(Some(Some((n.identity(g), n.clone())))),
+                Some(_) => Ok(None),
+            },
+        )
+        .await
+    {
+        Ok(Some(pair)) => pair,
+        Ok(None) => return Ok(StepOutcome::Skipped),
+        Err(e) if e.outcome == "unknown" && e.message.contains("unavailable") => {
+            return fail("not_applied", "Audio device mute state is unavailable");
         }
+        Err(e) => return Err(e),
     };
-    let identity = identity(&graph, &node);
     let (levels, muted, original_muted) = device_step_plan(&node, step, overdrive)?;
-    let change = async {
-        native
-            .patch(
-                identity.clone(),
-                AudioPatch {
-                    muted: Some(true),
-                    volumes: Some(levels.clone()),
-                },
-            )
-            .await?;
-        native
-            .patch(
-                identity.clone(),
-                AudioPatch {
-                    muted: Some(muted),
-                    volumes: None,
-                },
-            )
-            .await
-    }
-    .await;
-    if change.is_ok() {
+    if apply_levels(native, &id, levels.clone(), muted)
+        .await
+        .is_ok()
+    {
         return Ok(StepOutcome::Applied);
     }
     let current = native.snapshot();
-    let live = native::validate_identity(&current, &identity)
-        .map_err(|_| Failure::unknown("Audio device changed during scene recovery"))?;
-    // Avoid overwriting an unrelated external level change during recovery.
+    let live = native::validate_identity(&current, &id)
+        .map_unknown("Audio device changed during scene recovery")?;
     if !close(&live.audio.volumes, &levels) && !close(&live.audio.volumes, &node.audio.volumes) {
-        return Err(Failure::unknown(
-            "Device changed externally during scene recovery",
-        ));
+        return unknown("Device changed externally during scene recovery");
     }
-    let restored_volumes: Vec<f64> = node
+    let orig: Vec<f64> = node
         .audio
         .volumes
         .iter()
@@ -584,26 +421,9 @@ async fn device(native: &Handle, step: &Value, overdrive: bool) -> Result<StepOu
             }
         })
         .collect();
-    native
-        .patch(
-            identity.clone(),
-            AudioPatch {
-                muted: Some(true),
-                volumes: Some(restored_volumes),
-            },
-        )
+    apply_levels(native, &id, orig, original_muted)
         .await
-        .map_err(|_| Failure::unknown("Audio device state could not be restored"))?;
-    native
-        .patch(
-            identity,
-            AudioPatch {
-                muted: Some(original_muted),
-                volumes: None,
-            },
-        )
-        .await
-        .map_err(|_| Failure::unknown("Audio device state could not be restored"))?;
+        .map_unknown("Audio device state could not be restored")?;
     Ok(StepOutcome::Restored)
 }
 

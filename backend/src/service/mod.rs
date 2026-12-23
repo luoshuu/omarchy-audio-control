@@ -1,21 +1,18 @@
 //! Shared coordinator: lifecycle, operation admission and protocol dispatch.
-mod audio;
 mod automation;
-mod diagnostics;
-mod groups;
+mod commands;
 mod master_mute;
 mod microphone;
 mod pcm;
-mod policy;
-mod routing;
 mod state;
 
+use crate::files::FileLock;
 use crate::native;
-use crate::protocol::{Failure, MAX_FRAME_BYTES, MAX_SNAPSHOT_BYTES, Request, Result};
+use crate::protocol::{MAX_FRAME_BYTES, MAX_SNAPSHOT_BYTES, OptExt, Request, ResExt, Result, fail};
 use crate::storage::Storage;
 use crate::{PROTOCOL_VERSION, SERVICE_NAME};
-use serde::Deserialize;
 use serde_json::{Value, json};
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::watch;
@@ -27,6 +24,10 @@ struct CatalogState {
     fingerprint: u64,
     initialized: bool,
     last_sequence: u64,
+    generation: String,
+    ready: bool,
+    connected: bool,
+    revs: [u64; 4],
 }
 
 /// Shared by all UI/CLI connections. Domain state and transaction ownership
@@ -43,7 +44,7 @@ pub struct Service {
     draining: AtomicBool,
     shutdown: watch::Sender<bool>,
     microphone: tokio::sync::Mutex<microphone::Session>,
-    diagnostics: tokio::sync::Mutex<Option<diagnostics::Sample>>,
+    diagnostics: tokio::sync::Mutex<Option<std::time::Instant>>,
     catalog: std::sync::Mutex<CatalogState>,
 }
 
@@ -54,9 +55,7 @@ impl Drop for Service {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NoParams {}
+crate::params!(NoParams {});
 
 impl Service {
     pub fn new() -> std::io::Result<Arc<Self>> {
@@ -72,20 +71,19 @@ impl Service {
         service.start_automation();
         let weak = Arc::downgrade(&service);
         tokio::spawn(async move {
-            let initial = graph.borrow_and_update().clone();
-            if initial.sequence != 0 || initial.connected || initial.ready {
-                if let Some(service) = weak.upgrade() {
-                    service.publish_graph(&initial);
-                } else {
-                    return;
+            let mut initial = true;
+            loop {
+                {
+                    let next = graph.borrow_and_update().clone();
+                    let Some(svc) = weak.upgrade() else { break };
+                    if !initial || next.sequence != 0 || next.connected || next.ready {
+                        svc.publish_graph(&next);
+                    }
                 }
-            }
-            while graph.changed().await.is_ok() {
-                let snapshot = graph.borrow_and_update().clone();
-                let Some(service) = weak.upgrade() else {
+                initial = false;
+                if graph.changed().await.is_err() {
                     break;
-                };
-                service.publish_graph(&snapshot);
+                }
             }
         });
         Ok(service)
@@ -142,13 +140,13 @@ impl Service {
         connection: Option<u64>,
     ) -> Result<tokio::task::JoinHandle<Result<Value>>> {
         if self.draining.load(Ordering::SeqCst) {
-            return Err(Failure::new("disconnected", "Audio service is stopping"));
+            return fail("disconnected", "Audio service is stopping");
         }
         let permit = self
             .operations
             .clone()
             .try_acquire_owned()
-            .map_err(|_| Failure::new("busy", "Audio operation queue is full"))?;
+            .map_fail("busy", "Audio operation queue is full")?;
         Ok(tokio::spawn(async move {
             let _permit = permit;
             self.handle_for(&request, connection).await
@@ -163,37 +161,59 @@ impl Service {
         self.draining.store(true, Ordering::SeqCst);
         let _ = self.shutdown.send(true);
         self.stop_microphone(None, true).await;
-        // The listener is closed before this barrier, so no new work can arrive.
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(15),
             self.operations.acquire_many(MAX_OPERATIONS),
         )
         .await;
-        // Stop any microphone session that was still initializing when drain began.
         self.stop_microphone(None, true).await;
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.mutation.lock()).await;
+    }
+
+    fn native(&self) -> Result<&native::Handle> {
+        self.native
+            .as_ref()
+            .or_fail("disconnected", "Native audio is unavailable")
+    }
+
+    fn store(&self, msg: &str) -> Result<Storage> {
+        self.storage.clone().or_fail("configuration_error", msg)
     }
 
     async fn transaction(&self) -> Result<tokio::sync::MutexGuard<'_, ()>> {
         tokio::time::timeout(std::time::Duration::from_secs(5), self.mutation.lock())
             .await
-            .map_err(|_| {
-                Failure::new(
-                    "busy",
-                    "Another audio operation is still finishing; no change was started",
-                )
-            })
+            .map_fail(
+                "busy",
+                "Another audio operation is still finishing; no change was started",
+            )
     }
 
-    fn set_busy_for(&self, busy: bool, operation: &str) {
+    async fn mutate<F, Fut>(&self, op: &str, reload: bool, work: F) -> Result<Value>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Value>>,
+    {
+        let _tx = self.transaction().await?;
+        let _lock = FileLock::mutation().await?;
+        let _busy = self.busy(op);
+        let result = work().await;
+        if reload {
+            self.reload_stores().await?;
+        }
+        result
+    }
+
+    fn set_operation(&self, operation: &str) {
         self.update_state(|state| {
-            state["busy"] = json!(busy);
-            state["operation"] = json!(if busy { operation } else { "" });
+            state["busy"] = json!(!operation.is_empty());
+            state["operation"] = json!(operation);
         });
     }
 
-    fn set_busy(&self, busy: bool) {
-        self.set_busy_for(busy, "transaction");
+    fn busy(&self, operation: &str) -> Busy<'_> {
+        self.set_operation(operation);
+        Busy(self)
     }
 
     pub async fn handle(self: &Arc<Self>, request: &Request) -> Result<Value> {
@@ -218,7 +238,9 @@ impl Service {
                         "store.read", "settings.set", "preferences.default", "preferences.profile",
                         "rules.set_app", "rules.delete_app", "devices.alias", "devices.flag", "devices.forget",
                         "scenes.save", "scenes.delete", "scene.apply", "scene.capture",
-                        "microphone.start", "microphone.stop", "diagnostics.refresh", "diagnostics.copy", "groups.create", "groups.update", "groups.delete", "policy.set", "port.set", "profile.set", "default.set", "default.compat", "route.set",
+                        "microphone.start", "microphone.stop", "diagnostics.refresh", "diagnostics.copy",
+                        "groups.create", "groups.update", "groups.delete", "policy.set", "port.set",
+                        "profile.set", "default.set", "default.compat", "route.set",
                         "pcm.read", "pcm.probe", "pcm.set"
                     ],
                     "maxFrameBytes": MAX_FRAME_BYTES, "maxSnapshotBytes": MAX_SNAPSHOT_BYTES
@@ -259,7 +281,7 @@ impl Service {
             | "devices.flag"
             | "scenes.save"
             | "scenes.delete" => self.store_request(request).await,
-            _ => Err(Failure::new("method_not_found", "Unknown control method")),
+            _ => fail("method_not_found", "Unknown control method"),
         }
     }
 }
@@ -267,7 +289,7 @@ impl Service {
 struct Busy<'a>(&'a Service);
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
-        self.0.set_busy(false);
+        self.0.set_operation("");
     }
 }
 
@@ -276,14 +298,10 @@ pub struct Lease(std::sync::Weak<Service>);
 impl Drop for Lease {
     fn drop(&mut self) {
         if let Some(service) = self.0.upgrade() {
-            service
-                .users
-                .send_modify(|users| *users = users.saturating_sub(1));
+            service.users.send_modify(|u| *u = u.saturating_sub(1));
             if *service.users.borrow() == 0 {
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        service.stop_microphone_if_idle().await;
-                    });
+                    handle.spawn(async move { service.stop_microphone_if_idle().await });
                 }
             }
         }

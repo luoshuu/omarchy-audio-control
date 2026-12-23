@@ -1,58 +1,77 @@
 //! Snapshot publication and persisted-store observation.
-use super::{Busy, Service};
-use crate::native;
+use super::Service;
+use crate::files::{self, FileLock};
+use crate::native::{self, REV_CATALOG, REV_DEVICES, REV_LINKS, REV_METADATA};
 use crate::protocol::{
-    self, Failure, MAX_FRAME_BYTES, MAX_SNAPSHOT_BYTES, Request, Response, Result,
+    self, MAX_FRAME_BYTES, MAX_SNAPSHOT_BYTES, OptExt, Request, ResExt, Response, Result, fail,
 };
 use crate::storage::{self, Kind};
 use serde_json::{Value, json};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use std::time::Duration;
 
 fn catalog_fingerprint(graph: &native::Graph) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    graph.generation.hash(&mut hasher);
-    graph.ready.hash(&mut hasher);
-    graph.nodes.len().hash(&mut hasher);
-    for node in graph.nodes.values() {
-        node.id.hash(&mut hasher);
-        node.serial.hash(&mut hasher);
-        node.properties.hash(&mut hasher);
-        (!node.state.is_empty()).hash(&mut hasher);
+    let mut h = DefaultHasher::new();
+    (&graph.generation, graph.ready, graph.nodes.len()).hash(&mut h);
+    for n in graph.nodes.values() {
+        (n.id, &n.serial, &n.properties, !n.state.is_empty()).hash(&mut h);
     }
-    graph.devices.len().hash(&mut hasher);
-    for device in graph.devices.values() {
-        device.id.hash(&mut hasher);
-        device.revision.hash(&mut hasher);
-        device.catalog_ready.hash(&mut hasher);
-        device.properties.hash(&mut hasher);
+    graph.devices.len().hash(&mut h);
+    for d in graph.devices.values() {
+        (d.id, d.revision, d.catalog_ready, &d.properties).hash(&mut h);
     }
-    graph.metadata.len().hash(&mut hasher);
+    graph.metadata.len().hash(&mut h);
     for (name, entries) in &graph.metadata {
-        name.hash(&mut hasher);
-        entries.len().hash(&mut hasher);
-        for (key, value) in entries {
-            key.hash(&mut hasher);
-            value.subject.hash(&mut hasher);
-            value.key.hash(&mut hasher);
-            value.value.hash(&mut hasher);
-            value.type_.hash(&mut hasher);
+        (name, entries.len()).hash(&mut h);
+        for (k, v) in entries {
+            (k, v.subject, &v.key, &v.value, &v.type_).hash(&mut h);
         }
     }
-    hasher.finish()
+    h.finish()
+}
+
+pub(super) fn bump_rev(target: &mut Value, key: &str) {
+    let next = target[key]
+        .as_str()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0)
+        + 1;
+    target[key] = json!(next.to_string());
 }
 
 pub(super) fn enforce_snapshot_budget(state: &mut Value) {
-    if protocol::encode(state).is_ok_and(|encoded| encoded.len() <= MAX_SNAPSHOT_BYTES) {
+    if protocol::encode(state).is_ok_and(|s| s.len() <= MAX_SNAPSHOT_BYTES) {
         return;
     }
-    if let Some(report) = state.get_mut("diagnostics").and_then(Value::as_object_mut) {
-        report.insert("snapshot".into(), Value::Null);
-        report.insert(
+    if let Some(r) = state.get_mut("diagnostics").and_then(Value::as_object_mut) {
+        r.insert("snapshot".into(), Value::Null);
+        r.insert(
             "error".into(),
             json!("Diagnostics snapshot omitted because total state exceeded the transfer limit"),
         );
+    }
+    if protocol::encode(state).is_ok_and(|s| s.len() <= MAX_SNAPSHOT_BYTES) {
+        return;
+    }
+    for kind in [Kind::Scenes, Kind::Rules, Kind::Preferences] {
+        let key = kind.key();
+        if let Some(stores) = state.get_mut("stores").and_then(Value::as_object_mut) {
+            stores.insert(key.into(), storage::normalize(kind, &json!({})));
+        }
+        if let Some(errors) = state.get_mut("storeErrors").and_then(Value::as_object_mut) {
+            errors.insert(
+                key.into(),
+                json!(crate::protocol::Failure::new(
+                    "snapshot_too_large",
+                    "Audio configuration omitted because total state exceeded the transfer limit",
+                )),
+            );
+        }
+        if protocol::encode(state).is_ok_and(|s| s.len() <= MAX_SNAPSHOT_BYTES) {
+            return;
+        }
     }
 }
 
@@ -60,97 +79,105 @@ impl Service {
     pub(super) fn update_state(&self, change: impl FnOnce(&mut Value)) {
         self.state.send_modify(|state| {
             let value = Arc::make_mut(state);
-            // Assign under the same lock as publication so concurrent graph/file
-            // updates cannot publish a decreasing revision.
-            let revision = value["revision"]
-                .as_str()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(0)
-                + 1;
             change(value);
-            value["revision"] = json!(revision.to_string());
+            bump_rev(value, "revision");
         });
     }
 
     pub(super) fn publish_graph(&self, graph: &native::Graph) {
-        let fingerprint = catalog_fingerprint(graph);
-        let catalog_changed = {
-            let mut catalog = self.catalog.lock().unwrap_or_else(|e| e.into_inner());
-            if graph.sequence != 0 && graph.sequence <= catalog.last_sequence {
+        let tracked = graph.revs[REV_CATALOG] != 0;
+        let fallback_fp = (!tracked).then(|| catalog_fingerprint(graph));
+        let changed = {
+            let mut cat = self.catalog.lock().unwrap_or_else(|e| e.into_inner());
+            if graph.sequence != 0 && graph.sequence <= cat.last_sequence {
                 return;
             }
             if graph.sequence != 0 {
-                catalog.last_sequence = graph.sequence;
+                cat.last_sequence = graph.sequence;
             }
-            let changed = !catalog.initialized || catalog.fingerprint != fingerprint;
-            if changed {
-                catalog.fingerprint = fingerprint;
-                catalog.initialized = true;
-            }
-            changed
+            let same = cat.initialized
+                && cat.generation == graph.generation
+                && cat.ready == graph.ready
+                && cat.connected == graph.connected;
+            let ch = if tracked {
+                std::array::from_fn(|i| !same || cat.revs[i] != graph.revs[i])
+            } else {
+                let fp = fallback_fp.unwrap();
+                let c = !cat.initialized || cat.fingerprint != fp;
+                cat.fingerprint = fp;
+                [c, true, true, true]
+            };
+            cat.initialized = true;
+            cat.generation.clone_from(&graph.generation);
+            cat.ready = graph.ready;
+            cat.connected = graph.connected;
+            cat.revs = graph.revs;
+            ch
         };
-        let links = json!(graph.links.values().collect::<Vec<_>>());
-        let links_changed = self.state.borrow()["links"] != links;
-        let routes_and_outputs = if catalog_changed || links_changed {
-            Some((
+        let links = changed[REV_LINKS].then(|| json!(graph.links.values().collect::<Vec<_>>()));
+        // Build expensive fields outside the watch lock, in published order.
+        let routes = (changed[REV_CATALOG]
+            || links
+                .as_ref()
+                .is_some_and(|l| tracked || self.state.borrow()["links"] != *l))
+        .then(|| {
+            (
                 crate::routing::snapshot(graph),
                 crate::outputs::snapshot(graph),
-            ))
-        } else {
-            None
-        };
-        let catalog_fields = if catalog_changed {
+            )
+        });
+        let virtual_inputs = routes
+            .is_none()
+            .then(|| crate::outputs::virtual_inputs_snapshot(graph));
+        let mut fields = Vec::with_capacity(16);
+        if changed[REV_CATALOG] {
             let (profiles, ports) = native::catalog::snapshot(graph);
-            Some((
-                profiles,
-                ports,
-                native::catalog::input_loopbacks(graph),
-                native::catalog::recording_route_loopbacks(graph),
-                crate::pcm::snapshot(graph),
-            ))
-        } else {
-            None
-        };
-        let master = crate::outputs::master_snapshot(graph);
-        let nodes = json!(graph.nodes.values().collect::<Vec<_>>());
-        let devices = json!(graph.devices.values().collect::<Vec<_>>());
-        let metadata = json!(graph.metadata);
-        let policies = super::policy::snapshot(graph);
-
+            fields.extend([
+                ("profiles", profiles),
+                ("ports", ports),
+                ("inputLoopbacks", native::catalog::input_loopbacks(graph)),
+                (
+                    "recordingRouteLoopbacks",
+                    native::catalog::recording_route_loopbacks(graph),
+                ),
+                ("pcmDevices", crate::pcm::snapshot(graph)),
+            ]);
+        }
+        fields.extend([
+            ("connected", json!(graph.connected)),
+            ("graphReady", json!(graph.ready)),
+            ("catalogReady", json!(native::catalog::ready(graph))),
+            ("generation", json!(graph.generation)),
+            ("error", json!(graph.error)),
+            ("master", crate::outputs::master_snapshot(graph)),
+            ("nodes", json!(graph.nodes.values().collect::<Vec<_>>())),
+        ]);
+        if changed[REV_DEVICES] {
+            fields.push(("devices", json!(graph.devices.values().collect::<Vec<_>>())));
+        }
+        if let Some(links) = links {
+            fields.push(("links", links));
+        }
+        if changed[REV_METADATA] {
+            fields.push(("metadata", json!(graph.metadata)));
+            fields.push(("policies", super::commands::policy_snapshot(graph)));
+        }
         self.update_state(|state| {
-            if let Some((routes, outputs)) = routes_and_outputs {
+            if let Some((routes, outputs)) = routes {
                 state["routes"] = routes;
                 state["outputs"] = outputs;
-            } else if state["links"] != links {
-                state["routes"] = crate::routing::snapshot(graph);
-                state["outputs"] = crate::outputs::snapshot(graph);
+            } else if let (Some(outputs), Some(virtual_inputs)) = (
+                state.get_mut("outputs").and_then(Value::as_object_mut),
+                virtual_inputs,
+            ) {
+                outputs.insert("virtualInputs".into(), virtual_inputs);
             }
-            if let Some((profiles, ports, input_loopbacks, recording_loopbacks, pcm_devices)) =
-                catalog_fields
-            {
-                let revision = state["catalogRevision"]
-                    .as_str()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(0)
-                    + 1;
-                state["catalogRevision"] = json!(revision.to_string());
-                state["profiles"] = profiles;
-                state["ports"] = ports;
-                state["inputLoopbacks"] = input_loopbacks;
-                state["recordingRouteLoopbacks"] = recording_loopbacks;
-                state["pcmDevices"] = pcm_devices;
+            if changed[REV_CATALOG] {
+                bump_rev(state, "catalogRevision");
             }
-            state["connected"] = json!(graph.connected);
-            state["graphReady"] = json!(graph.ready);
-            state["catalogReady"] = json!(native::catalog::ready(graph));
-            state["generation"] = json!(graph.generation);
-            state["error"] = json!(graph.error);
-            state["master"] = master;
-            state["nodes"] = nodes;
-            state["devices"] = devices;
-            state["links"] = links;
-            state["metadata"] = metadata;
-            state["policies"] = policies;
+            for (key, value) in fields {
+                state[key] = value;
+            }
         });
     }
 
@@ -158,70 +185,58 @@ impl Service {
         let Some(storage) = self.storage.clone() else {
             return Ok(());
         };
-        let _store_sync = self.store_sync.lock().await;
-        let stores =
-            tokio::task::spawn_blocking(move || Kind::ALL.map(|kind| (kind, storage.read(kind))))
-                .await
-                .map_err(|_| Failure::new("internal_error", "Store reader stopped"))?;
+        let _sync = self.store_sync.lock().await;
+        let stores = tokio::task::spawn_blocking(move || {
+            Kind::ALL.map(|k| {
+                (
+                    k,
+                    storage.read(k).map(|doc| storage::snapshot_view(k, &doc)),
+                )
+            })
+        })
+        .await
+        .map_fail("internal_error", "Store reader stopped")?;
         self.state.send_if_modified(|state| {
-            let mut changed = !state["stores"].is_object() || !state["storeErrors"].is_object();
-            if !changed {
-                for (kind, result) in &stores {
+            let docs = &state["stores"];
+            let errors = &state["storeErrors"];
+            if docs.is_object()
+                && errors.is_object()
+                && stores.iter().all(|(kind, res)| {
                     let key = kind.key();
-                    match result {
-                        Ok(value) => {
-                            if state["stores"].get(key) != Some(value)
-                                || state["storeErrors"].get(key).is_some()
-                            {
-                                changed = true;
-                                break;
-                            }
-                        }
-                        Err(error) => {
-                            let error_json = json!(error);
-                            if state["stores"].get(key).is_none()
-                                || state["storeErrors"].get(key) != Some(&error_json)
-                            {
-                                changed = true;
-                                break;
-                            }
-                        }
+                    match res {
+                        Ok(v) => docs.get(key) == Some(v) && errors.get(key).is_none(),
+                        Err(e) => docs.get(key).is_some() && errors.get(key) == Some(&json!(e)),
                     }
-                }
-            }
-            if !changed {
+                })
+            {
                 return false;
             }
             let value = Arc::make_mut(state);
-            let revision = value["revision"]
-                .as_str()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(0)
-                + 1;
-            if !value["stores"].is_object() {
-                value["stores"] = json!({});
+            for k in ["stores", "storeErrors"] {
+                if !value[k].is_object() {
+                    value[k] = json!({});
+                }
             }
-            if !value["storeErrors"].is_object() {
-                value["storeErrors"] = json!({});
-            }
-            for (kind, result) in stores {
-                match result {
+            for (kind, res) in stores {
+                let key = kind.key();
+                match res {
                     Ok(doc) => {
-                        value["stores"][kind.key()] = doc;
-                        if let Some(errors) = value["storeErrors"].as_object_mut() {
-                            errors.shift_remove(kind.key());
-                        }
+                        value["stores"][key] = doc;
+                        value["storeErrors"]
+                            .as_object_mut()
+                            .unwrap()
+                            .shift_remove(key);
                     }
-                    Err(error) => {
-                        if value["stores"].get(kind.key()).is_none() {
-                            value["stores"][kind.key()] = storage::normalize(kind, &json!({}));
+                    Err(err) => {
+                        if value["stores"].get(key).is_none() {
+                            value["stores"][key] = storage::normalize(kind, &json!({}));
                         }
-                        value["storeErrors"][kind.key()] = json!(error);
+                        value["storeErrors"][key] = json!(err);
                     }
                 }
             }
             enforce_snapshot_budget(value);
-            value["revision"] = json!(revision.to_string());
+            bump_rev(value, "revision");
             true
         });
         Ok(())
@@ -233,13 +248,8 @@ impl Service {
                 return false;
             }
             let value = Arc::make_mut(state);
-            let revision = value["revision"]
-                .as_str()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(0)
-                + 1;
             value["storeWatchError"] = next;
-            value["revision"] = json!(revision.to_string());
+            bump_rev(value, "revision");
             true
         });
     }
@@ -251,42 +261,37 @@ impl Service {
         let weak = Arc::downgrade(self);
         let mut shutdown = self.shutdown.subscribe();
         tokio::spawn(async move {
-            loop {
-                if *shutdown.borrow() {
-                    return;
-                }
-                let storage_for_watch = storage.clone();
-                let watcher = tokio::task::spawn_blocking(move || {
+            while !*shutdown.borrow() {
+                let s = storage.clone();
+                let watcher = files::blocking("Store watcher stopped", false, move || {
                     let paths = Kind::ALL
                         .into_iter()
-                        .map(|kind| storage_for_watch.path(kind))
+                        .map(|k| s.path(k))
                         .collect::<Result<Vec<_>>>()?;
                     crate::file_watch::Watcher::new(&paths).map_err(Into::into)
                 })
-                .await
-                .unwrap_or_else(|_| Err(Failure::new("internal_error", "Store watcher stopped")));
-                if let Some(service) = weak.upgrade() {
-                    // Watches precede the read so replacement during startup is observed.
-                    let _ = service.reload_stores().await;
-                    match &watcher {
-                        Err(error) => service.set_store_watch_error(json!(error)),
-                        Ok(_) => service.set_store_watch_error(Value::Null),
-                    }
-                } else {
+                .await;
+                let Some(service) = weak.upgrade() else {
                     return;
-                }
+                };
+                // Watches precede the read so replacement during startup is observed.
+                let _ = service.reload_stores().await;
+                service.set_store_watch_error(
+                    watcher.as_ref().err().map_or(Value::Null, |e| json!(e)),
+                );
+                drop(service);
                 if let Ok(watcher) = watcher {
                     loop {
-                        let event = tokio::select! {
+                        let ev = tokio::select! {
                             _ = shutdown.changed() => return,
-                            result = watcher.changed() => result,
+                            r = watcher.changed() => r,
                         };
-                        if event.is_err() {
+                        if ev.is_err() {
                             break;
                         }
                         tokio::select! {
                             _ = shutdown.changed() => return,
-                            _ = tokio::time::sleep(std::time::Duration::from_millis(40)) => {}
+                            _ = tokio::time::sleep(Duration::from_millis(40)) => (),
                         }
                         let Some(service) = weak.upgrade() else {
                             return;
@@ -299,7 +304,7 @@ impl Service {
                 }
                 tokio::select! {
                     _ = shutdown.changed() => return,
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => (),
                 }
             }
         });
@@ -309,56 +314,49 @@ impl Service {
         let storage = self
             .storage
             .clone()
-            .ok_or_else(|| Failure::new("unavailable", "Stores are unavailable"))?;
+            .or_fail("unavailable", "Stores are unavailable")?;
+        let run = || {
+            let (cmd, store) = (request.clone(), storage.clone());
+            files::blocking("Store operation stopped unexpectedly", true, move || {
+                store.handle(&cmd)
+            })
+        };
         if request.method == "store.read" {
-            let command = request.clone();
-            let result = tokio::task::spawn_blocking(move || storage.handle(&command))
-                .await
-                .map_err(|_| Failure::unknown("Store operation stopped unexpectedly"))?;
-            let value =
-                result?.ok_or_else(|| Failure::new("method_not_found", "Unknown store method"))?;
-            let response = Response::new(Some(&request.id), Ok(value.clone()));
-            if protocol::encode(&response)?.len() + 1 > MAX_FRAME_BYTES {
-                return Err(Failure::new(
+            let value = run()
+                .await?
+                .or_fail("method_not_found", "Unknown store method")?;
+            if protocol::encode(&Response::new(Some(&request.id), Ok(value.clone())))?.len() + 1
+                > MAX_FRAME_BYTES
+            {
+                return fail(
                     "response_too_large",
                     "Audio store is too large for one reply; use state.subscribe",
-                ));
+                );
             }
             return Ok(value);
         }
         let forgetting = request.method == "devices.forget";
-        let _transaction = self.transaction().await?;
+        let _tx = self.transaction().await?;
         let _external = if forgetting {
-            Some(crate::files::FileLock::mutation().await?)
+            Some(FileLock::mutation().await?)
         } else {
             None
         };
-        self.set_busy(true);
-        let _busy = Busy(self);
-        let command = request.clone();
-        let write_storage = storage.clone();
-        let result = tokio::task::spawn_blocking(move || write_storage.handle(&command))
-            .await
-            .map_err(|_| Failure::unknown("Store operation stopped unexpectedly"))?;
+        let _busy = self.busy("transaction");
+        let result = run().await;
         self.reload_stores().await?;
         if forgetting && result.is_ok() {
-            if let Some(native) = &self.native {
-                let native = native.clone();
-                // The saved group is gone even when its old combine module is
-                // still briefly in use; reconciliation removes it once safe.
-                if let Ok(reconciled) = tokio::task::spawn_blocking(move || {
+            if let Some(native) = self.native.clone() {
+                if let Ok(rec) = tokio::task::spawn_blocking(move || {
                     crate::groups::apply(&native, &storage, crate::groups::Change::Reconcile)
                 })
                 .await
                 {
-                    self.apply_reconcile_state(reconciled);
+                    self.apply_reconcile_state(rec);
                 }
             }
         }
-        let _value =
-            result?.ok_or_else(|| Failure::new("method_not_found", "Unknown store method"))?;
-        // Stores can exceed a single response frame. Subscribers receive the
-        // updated document through bounded snapshot chunks before completion.
+        result?.or_fail("method_not_found", "Unknown store method")?;
         Ok(json!({"outcome": "applied"}))
     }
 }
@@ -390,5 +388,114 @@ mod tests {
         let state = service.state.borrow().clone();
         assert_eq!(state["connected"], true);
         assert_eq!(state["generation"], "gen-1");
+    }
+
+    #[test]
+    fn publish_graph_updates_virtual_inputs_on_props_only_changes() {
+        use crate::native::Node;
+        use std::collections::BTreeMap;
+
+        let service = Service::new().unwrap();
+        let mut graph = Graph {
+            sequence: 1,
+            connected: true,
+            ready: true,
+            generation: "gen-virt".into(),
+            revs: [1, 1, 1, 1],
+            ..Graph::default()
+        };
+        graph.nodes.insert(
+            55,
+            Node {
+                id: 55,
+                serial: "550".into(),
+                name: "easyeffects_source".into(),
+                state: "Idle".into(),
+                properties: BTreeMap::from([("media.class".into(), "Audio/Source/Virtual".into())]),
+                ..Node::default()
+            },
+        );
+        service.publish_graph(&graph);
+        assert_eq!(
+            service.state.borrow()["outputs"]["virtualInputs"],
+            serde_json::json!({})
+        );
+
+        // Props arrive without bumping catalog or link revisions.
+        graph.sequence = 2;
+        let node = graph.nodes.get_mut(&55).unwrap();
+        node.audio.volumes = vec![0.65, 0.65];
+        node.audio.channels = vec![3, 4];
+        node.audio.muted = Some(false);
+        service.publish_graph(&graph);
+        let state = service.state.borrow().clone();
+        assert_eq!(state["outputs"]["virtualInputs"]["55"]["volume"], 0.65);
+        assert_eq!(state["outputs"]["virtualInputs"]["55"]["muted"], false);
+        assert_eq!(state["outputs"]["virtualInputs"]["55"]["channelCount"], 2);
+
+        // Subsequent volume/mute update also propagates without catalog rebuild.
+        graph.sequence = 3;
+        let node = graph.nodes.get_mut(&55).unwrap();
+        node.audio.volumes = vec![0.3, 0.3];
+        node.audio.muted = Some(true);
+        service.publish_graph(&graph);
+        let state = service.state.borrow().clone();
+        assert_eq!(state["outputs"]["virtualInputs"]["55"]["volume"], 0.3);
+        assert_eq!(state["outputs"]["virtualInputs"]["55"]["muted"], true);
+    }
+
+    #[test]
+    fn publish_graph_republishes_policies_when_graph_becomes_ready() {
+        use crate::native::MetadataValue;
+        use std::collections::BTreeMap;
+
+        let service = Service::new().unwrap();
+        let entry = |key: &str, value: &str| {
+            (
+                format!("0:{key}"),
+                MetadataValue {
+                    subject: 0,
+                    key: key.into(),
+                    value: value.into(),
+                    type_: "Spa:String:JSON".into(),
+                },
+            )
+        };
+        let mut graph = Graph {
+            sequence: 1,
+            connected: true,
+            ready: false,
+            generation: "gen-policy".into(),
+            revs: [1, 1, 1, 1],
+            metadata_ids: BTreeMap::from([
+                ("schema-sm-settings".into(), 10),
+                ("sm-settings".into(), 11),
+                ("persistent-sm-settings".into(), 12),
+            ]),
+            metadata: BTreeMap::from([
+                (
+                    "schema-sm-settings".into(),
+                    BTreeMap::from([entry("node.features.audio.mono", "{}")]),
+                ),
+                (
+                    "sm-settings".into(),
+                    BTreeMap::from([entry("node.features.audio.mono", "false")]),
+                ),
+                ("persistent-sm-settings".into(), BTreeMap::new()),
+            ]),
+            ..Graph::default()
+        };
+        service.publish_graph(&graph);
+        assert_eq!(service.state.borrow()["policies"], serde_json::json!({}));
+
+        // Graph becomes ready later without another metadata revision bump.
+        graph.sequence = 2;
+        graph.ready = true;
+        graph.revs[0] = 2;
+        service.publish_graph(&graph);
+        assert_eq!(
+            service.state.borrow()["policies"]["node.features.audio.mono"],
+            serde_json::json!(false)
+        );
     }
 }

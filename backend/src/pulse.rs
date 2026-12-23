@@ -1,11 +1,11 @@
 //! Short-lived Pulse connections for server-owned groups and diagnostic formats.
 //! The mainloop and all callbacks stay on the calling blocking worker.
-use crate::protocol::{Failure, Result};
+use crate::protocol::{Failure, OptExt, Result, fail, unknown};
 use libpulse_binding as pulse;
 use pulse::callbacks::ListResult;
 use pulse::context::{
     Context, FlagSet, State,
-    introspect::{ModuleInfo, SinkInfo, SinkInputInfo, SourceInfo},
+    introspect::{Introspector, ModuleInfo, SinkInfo, SinkInputInfo, SourceInfo},
 };
 use pulse::mainloop::standard::Mainloop;
 use pulse::operation::{Operation, State as OperationState};
@@ -53,166 +53,118 @@ impl Session {
         }
         self.mainloop
             .prepare(Some(pulse::time::MicroSeconds(20_000)))
-            .map_err(|_| unavailable())?;
-        self.mainloop.poll().map_err(|_| unavailable())?;
-        self.mainloop.dispatch().map_err(|_| unavailable())?;
+            .and_then(|_| self.mainloop.poll())
+            .and_then(|_| self.mainloop.dispatch())
+            .map(|_| ())
+            .map_err(|_| unavailable())
+    }
+
+    fn finish<T: ?Sized>(&mut self, mut op: Operation<T>, mutation: bool) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut_err =
+            || Failure::unknown("The audio server did not confirm the output group change");
+        while op.get_state() == OperationState::Running {
+            if let Err(err) = self.step(deadline) {
+                op.cancel();
+                return Err(if mutation { mut_err() } else { err });
+            }
+        }
+        if op.get_state() != OperationState::Done {
+            return Err(if mutation { mut_err() } else { unavailable() });
+        }
         Ok(())
     }
 
-    fn finish<T: ?Sized>(&mut self, mut operation: Operation<T>, mutation: bool) -> Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while operation.get_state() == OperationState::Running {
-            if let Err(error) = self.step(deadline) {
-                operation.cancel();
-                return Err(if mutation {
-                    Failure::unknown("The audio server did not confirm the output group change")
-                } else {
-                    error
-                });
-            }
+    fn call<T: Default, O: ?Sized>(
+        &mut self,
+        mutation: bool,
+        start: impl FnOnce(Introspector, Rc<RefCell<T>>) -> Operation<O>,
+    ) -> Result<T> {
+        if self.context.get_state() != State::Ready || Instant::now() >= self.deadline {
+            return Err(unavailable());
         }
-        if operation.get_state() != OperationState::Done {
-            return Err(if mutation {
-                Failure::unknown("The audio server did not confirm the output group change")
-            } else {
-                unavailable()
-            });
+        let slot = Rc::new(RefCell::new(T::default()));
+        let op = start(self.context.introspect(), slot.clone());
+        self.finish(op, mutation)?;
+        Ok(std::mem::take(&mut *slot.borrow_mut()))
+    }
+
+    fn list<T, O: ?Sized>(
+        &mut self,
+        start: impl FnOnce(Introspector, Rc<RefCell<List<T>>>) -> Operation<O>,
+    ) -> Result<Vec<T>> {
+        let list = self.call(false, start)?;
+        if list.complete && !list.failed {
+            Ok(list.values)
+        } else {
+            Err(unavailable())
         }
-        Ok(())
     }
 
     pub fn sinks(&mut self) -> Result<Vec<SinkInfo<'static>>> {
-        self.ready()?;
-        let list = Rc::new(RefCell::new(List::default()));
-        let callback = list.clone();
-        let op = self.context.introspect().get_sink_info_list(move |item| {
-            callback
-                .borrow_mut()
-                .push(item.map_owned(SinkInfo::to_owned), 512);
-        });
-        self.finish(op, false)?;
-        std::mem::take(&mut *list.borrow_mut()).result()
+        self.list(|i, cb| {
+            i.get_sink_info_list(move |x| cb.borrow_mut().push(x, 512, SinkInfo::to_owned))
+        })
     }
-
     pub fn sources(&mut self) -> Result<Vec<SourceInfo<'static>>> {
-        self.ready()?;
-        let list = Rc::new(RefCell::new(List::default()));
-        let callback = list.clone();
-        let op = self.context.introspect().get_source_info_list(move |item| {
-            callback
-                .borrow_mut()
-                .push(item.map_owned(SourceInfo::to_owned), 512);
-        });
-        self.finish(op, false)?;
-        std::mem::take(&mut *list.borrow_mut()).result()
+        self.list(|i, cb| {
+            i.get_source_info_list(move |x| cb.borrow_mut().push(x, 512, SourceInfo::to_owned))
+        })
     }
-
     pub fn modules(&mut self) -> Result<Vec<ModuleInfo<'static>>> {
-        self.ready()?;
-        let list = Rc::new(RefCell::new(List::default()));
-        let callback = list.clone();
-        let op = self.context.introspect().get_module_info_list(move |item| {
-            callback
-                .borrow_mut()
-                .push(item.map_owned(ModuleInfo::to_owned), 1024);
-        });
-        self.finish(op, false)?;
-        std::mem::take(&mut *list.borrow_mut()).result()
+        self.list(|i, cb| {
+            i.get_module_info_list(move |x| cb.borrow_mut().push(x, 1024, ModuleInfo::to_owned))
+        })
     }
-
     pub fn sink_inputs(&mut self) -> Result<Vec<SinkInputInfo<'static>>> {
-        self.ready()?;
-        let list = Rc::new(RefCell::new(List::default()));
-        let callback = list.clone();
-        let op = self
-            .context
-            .introspect()
-            .get_sink_input_info_list(move |item| {
-                callback
-                    .borrow_mut()
-                    .push(item.map_owned(SinkInputInfo::to_owned), 4096);
-            });
-        self.finish(op, false)?;
-        std::mem::take(&mut *list.borrow_mut()).result()
+        self.list(|i, cb| {
+            i.get_sink_input_info_list(move |x| {
+                cb.borrow_mut().push(x, 4096, SinkInputInfo::to_owned)
+            })
+        })
     }
 
     pub fn unmute_sink_input(&mut self, index: u32) -> Result<()> {
-        self.ready()?;
-        let success = Rc::new(RefCell::new(false));
-        let callback = success.clone();
-        let op = self.context.introspect().set_sink_input_mute(
-            index,
-            false,
-            Some(Box::new(move |ok| *callback.borrow_mut() = ok)),
-        );
-        self.finish(op, true)?;
-        if *success.borrow() {
+        let ok = self.call(true, |mut i, cb| {
+            i.set_sink_input_mute(index, false, Some(Box::new(move |v| *cb.borrow_mut() = v)))
+        })?;
+        if ok {
             Ok(())
         } else {
-            Err(Failure::new(
-                "group_failed",
-                "Could not restore output group playback",
-            ))
+            fail("group_failed", "Could not restore output group playback")
         }
     }
 
     pub fn in_use(&mut self, sink: &SinkInfo<'_>) -> Result<bool> {
-        self.ready()?;
-        let default = Rc::new(RefCell::new(None));
-        let callback = default.clone();
-        let op = self.context.introspect().get_server_info(move |info| {
-            *callback.borrow_mut() =
-                Some(info.default_sink_name.as_deref().unwrap_or("").to_owned());
-        });
-        self.finish(op, false)?;
-        let default = default.borrow().clone().ok_or_else(unavailable)?;
-        if sink.name.as_deref() == Some(default.as_str()) {
-            return Ok(true);
-        }
-        Ok(self
-            .sink_inputs()?
-            .iter()
-            .any(|input| input.sink == sink.index))
+        let default: String = self
+            .call(false, |i, cb| {
+                i.get_server_info(move |info| {
+                    *cb.borrow_mut() =
+                        Some(info.default_sink_name.as_deref().unwrap_or("").to_owned());
+                })
+            })?
+            .ok_or_else(unavailable)?;
+        Ok(sink.name.as_deref() == Some(default.as_str())
+            || self.sink_inputs()?.iter().any(|i| i.sink == sink.index))
     }
 
     pub fn load(&mut self, arguments: &str) -> Result<u32> {
-        self.ready()?;
-        let index = Rc::new(RefCell::new(None));
-        let callback = index.clone();
-        let op =
-            self.context
-                .introspect()
-                .load_module("module-combine-sink", arguments, move |id| {
-                    *callback.borrow_mut() = Some(id)
-                });
-        self.finish(op, true)?;
-        index
-            .borrow()
-            .filter(|id| *id != pulse::def::INVALID_INDEX)
-            .ok_or_else(|| Failure::new("group_failed", "Could not create the output group"))
+        self.call(true, |mut i, cb| {
+            i.load_module("module-combine-sink", arguments, move |id| {
+                *cb.borrow_mut() = Some(id)
+            })
+        })?
+        .filter(|&id| id != pulse::def::INVALID_INDEX)
+        .or_fail("group_failed", "Could not create the output group")
     }
 
     pub fn unload(&mut self, id: u32) -> Result<()> {
-        self.ready()?;
-        let success = Rc::new(RefCell::new(false));
-        let callback = success.clone();
-        let op = self
-            .context
-            .introspect()
-            .unload_module(id, move |ok| *callback.borrow_mut() = ok);
-        self.finish(op, true)?;
-        if *success.borrow() {
+        if self.call(true, |mut i, cb| {
+            i.unload_module(id, move |ok| *cb.borrow_mut() = ok)
+        })? {
             Ok(())
         } else {
-            Err(Failure::unknown("Could not confirm output group removal"))
-        }
-    }
-
-    fn ready(&self) -> Result<()> {
-        if self.context.get_state() != State::Ready || Instant::now() >= self.deadline {
-            Err(unavailable())
-        } else {
-            Ok(())
+            unknown("Could not confirm output group removal")
         }
     }
 }
@@ -238,30 +190,11 @@ impl<T> Default for List<T> {
     }
 }
 impl<T> List<T> {
-    fn push(&mut self, item: ListResult<T>, limit: usize) {
+    fn push<S>(&mut self, item: ListResult<S>, limit: usize, map: impl FnOnce(S) -> T) {
         match item {
-            ListResult::Item(value) if self.values.len() < limit => self.values.push(value),
+            ListResult::Item(v) if self.values.len() < limit => self.values.push(map(v)),
             ListResult::End => self.complete = true,
             _ => self.failed = true,
-        }
-    }
-    fn result(self) -> Result<Vec<T>> {
-        if self.complete && !self.failed {
-            Ok(self.values)
-        } else {
-            Err(unavailable())
-        }
-    }
-}
-trait MapOwned<T> {
-    fn map_owned<U>(self, map: impl FnOnce(T) -> U) -> ListResult<U>;
-}
-impl<T> MapOwned<T> for ListResult<T> {
-    fn map_owned<U>(self, map: impl FnOnce(T) -> U) -> ListResult<U> {
-        match self {
-            ListResult::Item(v) => ListResult::Item(map(v)),
-            ListResult::End => ListResult::End,
-            ListResult::Error => ListResult::Error,
         }
     }
 }

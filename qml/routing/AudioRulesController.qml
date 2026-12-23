@@ -1,371 +1,229 @@
 import QtQuick
 import Quickshell.Services.Pipewire
+import "../core"
 import "../core/Model.js" as Model
 
-// Shared saved-rule registry and live routing catalog. Both plugin surfaces
-// observe the same store through this component, so filtering, aliases, and
-// offline device presentation cannot drift apart again.
 Item {
   id: root
   property var service: null
-
-  required property var nodes
-
-  readonly property var rules: service && service.stores ? service.stores.rules || Model.parseAudioRules("") : Model.parseAudioRules("")
-  readonly property bool loaded: !!service && service.ready && !!service.stores
+  property var nodes: []
+  readonly property var rules: service && service.stores && service.stores.rules
+    ? service.stores.rules : Model.parseAudioRules("")
   property string error: ""
   property bool writing: false
+  property bool groupBusy: false
+  property string groupError: ""
   property bool destroying: false
-  readonly property bool busy: writing || (!!service && service.transactionBusy)
+  readonly property bool busy: writing || groupBusy || (!!service && service.transactionBusy)
+  readonly property bool serviceReady: !!service && service.ready
   Component.onDestruction: destroying = true
 
-  readonly property var nodeGroups: Model.classifyAudioNodes(nodes)
+  readonly property var outputState: serviceReady && service ? service.outputs : null
+  readonly property var nodeGroups: service && service.nodeGroups ? service.nodeGroups
+    : Model.classifyAudioNodes(nodes, service ? service.platformHints : null, outputState)
   readonly property var sinks: nodeGroups.sinks
   readonly property var sources: nodeGroups.sources
-  readonly property var liveSources: usableSources(service && service.ready ? service.inputLoopbacks : null)
-  readonly property var routeSources: usableSources(service && service.ready ? service.recordingRouteLoopbacks : null)
-  readonly property var sinkAvailability: service && service.ready ? service.outputs.availability : null
+  readonly property var liveSources: sources.filter(n => Model.usableInputNode(n, serviceReady && service ? service.inputLoopbacks : null, outputState))
+  readonly property var routeSources: sources.filter(n => Model.usableInputNode(n, serviceReady && service ? service.recordingRouteLoopbacks : null, outputState))
+  readonly property var sinkAvailability: serviceReady && service && service.outputs ? service.outputs.availability : null
   readonly property var playbackStreams: nodeGroups.playbackStreams
   readonly property var recordingStreams: nodeGroups.recordingStreams
-  readonly property var outputGroups: rules && rules.outputGroups ? rules.outputGroups : []
-  readonly property var physicalSinks: buildPhysicalSinks()
-  readonly property var availableApplicationLabels: Model.availableRuleApplicationLabels(
-    playbackStreams, recordingStreams, rules.appRules)
-  readonly property var targetOptions: buildTargetOptions()
+  readonly property var outputGroups: rules.outputGroups || []
+  readonly property var physicalSinks: sinks.filter(Model.isOutputGroupMemberSink)
+
+  readonly property var graphIndex: {
+    let phys = Object.create(null)
+    let live = Object.create(null)
+    let sinkCount = Object.create(null)
+    let srcCount = Object.create(null)
+    let groupsBySink = Object.create(null)
+    let favSet = Object.create(null)
+    let hiddenSet = Object.create(null)
+    for (let g of outputGroups.slice(0, 64)) if (g && g.sink && !groupsBySink[g.sink]) groupsBySink[g.sink] = g
+    for (let f of rules.devices.favorites) favSet[f] = true
+    for (let h of rules.devices.hidden) hiddenSet[h] = true
+    let add = (list, map, dir, counts) => {
+      for (let i = 0; i < list.length && i < 512; i++) {
+        let n = Model.nodeName(list[i])
+        if (!n) continue
+        if (counts) counts[n] = (counts[n] || 0) + 1
+        map[n] = map[n] ? { count: map[n].count + 1, direction: "", node: null } : { count: 1, direction: dir, node: list[i] }
+      }
+    }
+    add(physicalSinks, phys, "", null)
+    add(sinks, live, "playback", sinkCount)
+    add(routeSources, live, "recording", srcCount)
+    return { phys, live, sinkCount, srcCount, groupsBySink, favSet, hiddenSet }
+  }
+  readonly property var availableApplicationLabels: Model.availableRuleApplicationLabels(playbackStreams, recordingStreams, rules.appRules)
+  readonly property var targetOptions: collectOptions([sinks, routeSources], null, "")
   readonly property var outputGroupMemberOptions: memberOptionsFor(null)
   readonly property var managedDevices: buildManagedDevices()
-
   signal writeFinished(bool success)
+  signal groupFinished(string action, string message, bool isError)
 
+  function groupForSink(name) { return graphIndex.groupsBySink[Model.sanitizeIdentifier(String(name || ""), 160)] || null }
   function aliasFor(name) {
-    var group = groupForSink(name)
-    if (group) return String(group.name || "")
-    return String(Model.mapValue(
-      rules && rules.devices ? rules.devices.aliases : null,
-      String(name || ""), "") || "")
+    let g = groupForSink(name)
+    return g ? String(g.name || "") : String(Model.mapValue(rules.devices.aliases, String(name || ""), "") || "")
   }
-
-  function isHidden(name) {
-    if (groupForSink(name)) return false
-    return rules.devices.hidden.indexOf(String(name || "")) !== -1
-  }
-
-  function groupForSink(name) {
-    return Model.outputGroupForSink(outputGroups, String(name || ""))
-  }
-
-  function groupById(id) {
-    var key = String(id || "")
-    for (var i = 0; i < outputGroups.length && i < 64; i++)
-      if (outputGroups[i] && outputGroups[i].id === key) return outputGroups[i]
-    return null
-  }
-
-  function buildPhysicalSinks() {
-    var values = []
-    for (var i = 0; i < sinks.length && i < 512; i++)
-      if (Model.isOutputGroupMemberSink(sinks[i])) values.push(sinks[i])
-    return values
-  }
-
-  function usableSources(loopbacks) {
-    var values = []
-    for (var i = 0; i < sources.length && i < 512; i++) {
-      var node = sources[i]
-      if (Model.usableInputNode(node, loopbacks)) values.push(node)
-    }
-    return values
-  }
-
-  function physicalSinkInfo(name) {
-    var target = String(name || "")
-    var info = { count: 0, node: null }
-    for (var i = 0; i < physicalSinks.length && i < 512; i++) {
-      if (Model.nodeName(physicalSinks[i]) !== target) continue
-      info.count++
-      info.node = info.count === 1 ? physicalSinks[i] : null
-    }
-    return info
-  }
-
-  function outputGroupMembers(group) {
-    return group && group.members ? Model.listSnapshot(group.members) : []
-  }
-
+  function nodeLabel(node) { return aliasFor(Model.nodeName(node)) || Model.nodeLabel(node, AudioI18n) }
+  function isHidden(name) { return !groupForSink(name) && !!graphIndex.hiddenSet[String(name || "")] }
+  function physInfo(name) { return graphIndex.phys[String(name || "")] || { count: 0, node: null } }
+  function liveInfo(name) { return graphIndex.live[String(name || "")] || { count: 0, direction: "", node: null } }
+  function groupMembers(group) { return group && group.members ? Model.listSnapshot(group.members).slice(0, 8) : [] }
   function outputGroupAvailable(group) {
-    var members = outputGroupMembers(group)
-    if (!group || members.length < 2) return false
-    var virtualInfo = liveTargetInfo(group.sink)
-    if (virtualInfo.count !== 1 || virtualInfo.direction !== "playback"
-        || !Model.isManagedOutputGroupSink(virtualInfo.node)) return false
-    for (var i = 0; i < members.length && i < 8; i++)
-      if (physicalSinkInfo(members[i]).count !== 1) return false
-    return true
+    let members = groupMembers(group)
+    let v = group ? liveInfo(group.sink) : { count: 0, direction: "", node: null }
+    return members.length >= 2 && v.count === 1 && v.direction === "playback"
+      && Model.isManagedOutputGroupSink(v.node) && members.every(m => physInfo(m).count === 1)
   }
-
-  function outputGroupFallbackNode(group) {
-    var names = []
-    for (var i = 0; i < physicalSinks.length && i < 512; i++)
-      names.push(Model.nodeName(physicalSinks[i]))
-    var fallbackName = Model.outputGroupFallbackMember(group, names)
-    if (fallbackName === "") return null
-    var info = physicalSinkInfo(fallbackName)
-    return info.count === 1 ? info.node : null
-  }
-
   function outputGroupMemberLevels(group) {
-    var members = outputGroupMembers(group)
-    var levels = []
-    for (var i = 0; i < members.length && i < 8; i++) {
-      var member = members[i]
-      var info = physicalSinkInfo(member)
-      var connected = false
-      try {
-        connected = info.count === 1 && !!info.node
-          && info.node.ready === true && !!info.node.audio
-      } catch (_error) { }
-      levels.push({
-        name: member,
-        label: deviceLabel(member),
-        node: connected ? info.node : null,
-        connected: connected
-      })
-    }
-    return levels
+    return groupMembers(group).map(member => {
+      let info = physInfo(member)
+      let ok = false
+      try { ok = info.count === 1 && !!info.node && info.node.ready === true && !!info.node.audio } catch (_e) { }
+      return { name: member, label: deviceLabel(member), node: ok ? info.node : null, connected: ok }
+    })
   }
-
-  function outputGroupMemberSummary(group) {
-    var members = outputGroupMembers(group)
-    if (!group) return ""
-    var labels = []
-    for (var i = 0; i < members.length && i < 8; i++) {
-      var member = members[i]
-      labels.push(deviceLabel(member))
-    }
-    return labels.join(" + ")
-  }
-
   function outputGroupStatusText(group) {
-    var members = outputGroupMembers(group)
-    if (!group || members.length < 2)
-      return "Unavailable · choose at least two outputs"
-
-    var base = members.length + (members.length === 1 ? " output" : " outputs")
-    var disconnected = []
-    var ambiguous = []
-    for (var i = 0; i < members.length && i < 8; i++) {
-      var member = members[i]
-      var info = physicalSinkInfo(member)
-      if (info.count === 0) disconnected.push(deviceLabel(member))
-      else if (info.count > 1) ambiguous.push(deviceLabel(member))
-    }
-    if (disconnected.length > 0)
-      return base + " · " + disconnected.join(", ") + " disconnected"
-    if (ambiguous.length > 0)
-      return base + " · duplicate device name"
-
-    var virtualInfo = liveTargetInfo(group.sink)
-    if (virtualInfo.count !== 1 || virtualInfo.direction !== "playback")
-      return base + " · restoring…"
-    var pending = service && service.snapshot && Array.isArray(service.snapshot.pendingGroups)
-      ? service.snapshot.pendingGroups : []
-    if (pending.indexOf(group.id) !== -1)
-      return base + " · update pending while in use"
-    return base
+    let members = groupMembers(group)
+    if (!group || members.length < 2) return AudioI18n.t("group.status.unavailable", "Unavailable · choose at least two outputs")
+    let countText = AudioI18n.formatNumber(members.length)
+    let off = members.filter(m => physInfo(m).count === 0).map(deviceLabel)
+    if (off.length) return AudioI18n.tnf("group.status.disconnected", members.length, countText, off.join(", "))
+    if (members.some(m => physInfo(m).count > 1)) return AudioI18n.tnf("group.status.duplicateName", members.length, countText)
+    let v = liveInfo(group.sink)
+    if (v.count !== 1 || v.direction !== "playback") return AudioI18n.tnf("group.status.restoring", members.length, countText)
+    let pending = service && service.snapshot && Array.isArray(service.snapshot.pendingGroups) ? service.snapshot.pendingGroups : []
+    return pending.includes(group.id)
+      ? AudioI18n.tnf("group.status.updatePending", members.length, countText)
+      : AudioI18n.tnf("group.status.outputs", members.length, countText)
   }
-
-  function routingTargetLabel(name) {
-    var label = deviceLabel(name)
-    return groupForSink(name) ? label + " · Output group" : label
+  function deviceLabel(name) {
+    let target = String(name || "")
+    if (!target) return ""
+    let info = liveInfo(target)
+    return aliasFor(target) || (info.count === 1 ? Model.nodeLabel(info.node, AudioI18n) : target)
   }
-
+  function targetLabel(name) {
+    let label = deviceLabel(name)
+    return groupForSink(name) ? AudioI18n.tf("common.outputGroupLabel", label) : label
+  }
+  function targetIsLive(name) {
+    if (Model.isOutputGroupSink(name)) return !!groupForSink(name) && outputGroupAvailable(groupForSink(name))
+    let info = liveInfo(name)
+    return info.count === 1 && (info.direction !== "playback" || Model.mapValue(sinkAvailability, name, true) !== false)
+  }
+  function ruleSubtitle(rule) {
+    let target = rule ? String(rule.target || "") : ""
+    let label = deviceLabel(target) || AudioI18n.t("routing.rule.unknownDevice", "unknown device")
+    let live = targetIsLive(target)
+    if (rule && rule.direction === "recording")
+      return AudioI18n.tf(live ? "routing.rule.recording" : "routing.rule.recordingOffline", label)
+    return AudioI18n.tf(live ? "routing.rule.playback" : "routing.rule.playbackOffline", label)
+  }
+  function uniqueCollect(fn) {
+    let out = []
+    let seen = Object.create(null)
+    fn((key, item) => {
+      if (!key || seen[key] || out.length >= 512) return
+      seen[key] = true
+      out.push(item)
+    })
+    return out
+  }
   function memberOptionsFor(group) {
-    var options = []
-    var seen = []
-    var stored = outputGroupMembers(group)
-    for (var i = 0; i < physicalSinks.length && i < 512; i++) {
-      var name = Model.nodeName(physicalSinks[i])
-      if (name === "" || seen.indexOf(name) !== -1
-          || physicalSinkInfo(name).count !== 1) continue
-      seen.push(name)
-      options.push({
-        value: name,
-        label: deviceLabel(name),
-        description: "Connected output"
-      })
-    }
-    for (i = 0; i < stored.length && i < 8; i++) {
-      if (seen.indexOf(stored[i]) !== -1) continue
-      seen.push(stored[i])
-      options.push({
-        value: stored[i],
-        label: deviceLabel(stored[i]),
-        description: "Not connected"
-      })
-    }
-    return options
+    return uniqueCollect(add => {
+      for (let i = 0; i < physicalSinks.length && i < 512; i++) {
+        let name = Model.nodeName(physicalSinks[i])
+        if (physInfo(name).count === 1)
+          add(name, { value: name, label: deviceLabel(name), description: AudioI18n.t("group.member.connected", "Connected output") })
+      }
+      for (let m of groupMembers(group))
+        add(m, { value: m, label: deviceLabel(m), description: AudioI18n.t("group.member.notConnected", "Not connected") })
+    })
   }
-
-  function liveTargetInfo(name) {
-    var target = String(name || "")
-    var info = { count: 0, direction: "", node: null }
-    if (target === "") return info
-    var groups = [
-      { nodes: sinks, direction: "playback" },
-      { nodes: routeSources, direction: "recording" }
-    ]
-    for (var g = 0; g < groups.length; g++) {
-      for (var i = 0; i < groups[g].nodes.length && i < 512; i++) {
-        var node = groups[g].nodes[i]
-        if (Model.nodeName(node) !== target) continue
-        info.count++
-        if (info.count === 1) {
-          info.direction = groups[g].direction
-          info.node = node
-        } else {
-          info.direction = ""
-          info.node = null
+  function collectOptions(lists, counts, skip) {
+    return uniqueCollect(add => {
+      for (let list of lists) {
+        for (let i = 0; i < list.length && i < 512; i++) {
+          let name = Model.nodeName(list[i])
+          if (name && name !== skip && (counts ? counts[name] : liveInfo(name).count) === 1
+              && !isHidden(name) && targetIsLive(name))
+            add(name, { value: name, label: targetLabel(name) })
         }
       }
-    }
-    return info
-  }
-
-  function directionNameCount(devices, name) {
-    var target = String(name || "")
-    var count = 0
-    for (var i = 0; i < devices.length && i < 512; i++) {
-      if (Model.nodeName(devices[i]) === target) count++
-      if (count > 1) break
-    }
-    return count
-  }
-
-  function deviceLabel(name) {
-    var target = String(name || "")
-    if (target === "") return ""
-    var alias = aliasFor(target)
-    if (alias !== "") return alias
-    var info = liveTargetInfo(target)
-    return info.count === 1 ? Model.nodeLabel(info.node) : target
-  }
-
-  function targetIsLive(name) {
-    var group = groupForSink(name)
-    if (Model.isOutputGroupSink(name)) return !!group && outputGroupAvailable(group)
-    var info = liveTargetInfo(name)
-    return info.count === 1 && (info.direction !== "playback"
-      || Model.mapValue(sinkAvailability, name, true) !== false)
-  }
-
-  function optionsFor(direction, storedTarget) {
-    var recording = direction === "recording"
-    var devices = recording ? routeSources : sinks
-    var options = [{
-      value: "",
-      label: recording ? "Follow default input" : "Follow default output"
-    }]
-    var stored = String(storedTarget || "")
-    var seen = []
-    for (var i = 0; i < devices.length && i < 512 && options.length < 513; i++) {
-      var name = Model.nodeName(devices[i])
-      if (name !== "" && name !== stored && seen.indexOf(name) === -1
-          && directionNameCount(devices, name) === 1 && !isHidden(name)
-          && targetIsLive(name)) {
-        seen.push(name)
-        options.push({ value: name, label: routingTargetLabel(name) })
-      }
-    }
-    if (stored !== "") options.push({ value: stored, label: routingTargetLabel(stored) })
-    return options
-  }
-
-  function buildTargetOptions() {
-    var options = []
-    var seen = []
-    var groups = [sinks, routeSources]
-    for (var g = 0; g < groups.length; g++) {
-      for (var i = 0; i < groups[g].length && i < 512 && options.length < 512; i++) {
-        var name = Model.nodeName(groups[g][i])
-        if (name === "" || seen.indexOf(name) !== -1 || isHidden(name)
-            || liveTargetInfo(name).count !== 1 || !targetIsLive(name)) continue
-        seen.push(name)
-        options.push({ value: name, label: routingTargetLabel(name) })
-      }
-    }
-    return options
-  }
-
-  function directionForTarget(name) {
-    return targetIsLive(name) ? liveTargetInfo(name).direction : ""
-  }
-
-  function buildManagedDevices() {
-    var devices = []
-    var seen = []
-
-    function push(name, liveLabel) {
-      var key = String(name || "")
-      if (key === "" || Model.isOutputGroupSink(key)
-          || seen.indexOf(key) !== -1 || devices.length >= 512) return
-      seen.push(key)
-      var alias = root.aliasFor(key)
-      devices.push({
-        name: key,
-        title: alias !== "" ? alias : liveLabel,
-        favorite: root.rules.devices.favorites.indexOf(key) !== -1,
-        hidden: root.rules.devices.hidden.indexOf(key) !== -1
-      })
-    }
-
-    var i
-    for (i = 0; i < sinks.length; i++)
-      if (!Model.isOutputGroupSink(sinks[i]))
-        push(Model.nodeName(sinks[i]), Model.nodeLabel(sinks[i]))
-    for (i = 0; i < liveSources.length; i++)
-      push(Model.nodeName(liveSources[i]), Model.nodeLabel(liveSources[i]))
-    for (i = 0; i < rules.devices.favorites.length; i++)
-      push(rules.devices.favorites[i], rules.devices.favorites[i])
-    for (i = 0; i < rules.devices.hidden.length; i++)
-      push(rules.devices.hidden[i], rules.devices.hidden[i])
-    for (var aliasName in rules.devices.aliases) {
-      if (Model.hasOwn(rules.devices.aliases, aliasName)) push(aliasName, aliasName)
-    }
-
-    devices.sort(function(a, b) {
-      if (a.favorite !== b.favorite) return a.favorite ? -1 : 1
-      if (a.hidden !== b.hidden) return a.hidden ? 1 : -1
-      return 0
     })
-    return devices
   }
-
+  function optionsFor(direction, storedTarget) {
+    let rec = direction === "recording"
+    let stored = String(storedTarget || "")
+    let opts = [{
+      value: "",
+      label: rec ? AudioI18n.t("route.followDefaultInput", "Follow default input")
+        : AudioI18n.t("route.followDefaultOutput", "Follow default output")
+    }]
+      .concat(collectOptions([rec ? routeSources : sinks], rec ? graphIndex.srcCount : graphIndex.sinkCount, stored))
+    return stored ? opts.concat([{ value: stored, label: targetLabel(stored) }]) : opts
+  }
+  function directionForTarget(name) { return targetIsLive(name) ? liveInfo(name).direction : "" }
+  function buildManagedDevices() {
+    let list = uniqueCollect(add => {
+      let push = (name, liveLabel) => {
+        let key = String(name || "")
+        if (key && !Model.isOutputGroupSink(key))
+          add(key, { name: key, title: root.aliasFor(key) || liveLabel,
+            favorite: !!root.graphIndex.favSet[key], hidden: !!root.graphIndex.hiddenSet[key] })
+      }
+      for (let s of sinks) if (!Model.isOutputGroupSink(s)) push(Model.nodeName(s), Model.nodeLabel(s, AudioI18n))
+      for (let s of liveSources) push(Model.nodeName(s), Model.nodeLabel(s, AudioI18n))
+      for (let k of rules.devices.favorites.concat(rules.devices.hidden, Object.keys(rules.devices.aliases))) push(k, k)
+    })
+    return list.sort((a, b) => a.favorite !== b.favorite ? (a.favorite ? -1 : 1) : (a.hidden !== b.hidden ? (a.hidden ? 1 : -1) : 0))
+  }
   function write(args) {
-    if (busy || !service || !service.ready) return false
-    var method = ""
-    var params = ({})
-    if (args[0] === "set-app") {
-      method = "rules.set_app"; params = { app: args[1], direction: args[2], target: args[3] }
-    } else if (args[0] === "del-app") {
-      method = "rules.delete_app"; params = { app: args[1], direction: args[2] }
-    } else if (args[0] === "set-alias") {
-      method = "devices.alias"; params = { node: args[1], label: args[2] }
-    } else if (args[0] === "set-flag") {
-      method = "devices.flag"; params = { node: args[1], flag: args[2], value: args[3] === "true" }
-    } else return false
+    if (busy || !serviceReady) return false
+    let spec = {
+      "set-app": ["rules.set_app", { app: args[1], direction: args[2], target: args[3] }],
+      "del-app": ["rules.delete_app", { app: args[1], direction: args[2] }],
+      "set-alias": ["devices.alias", { node: args[1], label: args[2] }],
+      "set-flag": ["devices.flag", { node: args[1], flag: args[2], value: args[3] === "true" }]
+    }[args[0]]
+    if (!spec) return false
     error = ""
     writing = true
-    service.request(method, params, function(_result, failure) {
-      if (root.destroying) return
+    service.call(root, spec[0], spec[1], (_r, err) => {
       root.writing = false
-      root.error = failure ? failure.message : ""
-      root.writeFinished(!failure)
+      root.error = err ? err.message : ""
+      root.writeFinished(!err)
     })
     return true
   }
+  function mutateGroup(action, params, blocked) {
+    if (action === "create" || action === "update") params.members = Model.listSnapshot(params.members)
+    if (action === "create") params.name = String(params.name || "").trim()
+    if (action === "create" && (!params.name || params.members.length < 2)) return
+    if (action === "update" && params.members.length < 2)
+      return groupFinished(action, AudioI18n.t("group.error.minTwo", "An output group needs at least two devices"), true)
+    if (blocked || busy || !serviceReady)
+      return groupFinished(action, AudioI18n.t("routing.busyChange", "Another routing change is still finishing"), true)
+    groupError = ""
+    groupBusy = true
+    params.generation = String(service.snapshot.generation || "")
+    service.call(root, "groups." + action, params, (_r, err) => {
+      root.groupBusy = false
+      root.groupError = err ? err.message : ""
+      let missing = err && ["group_unavailable", "group_in_use", "member_unavailable"].includes(err.code)
+      let okText = action === "create" ? AudioI18n.t("group.status.created", "Created output group")
+        : action === "update" ? AudioI18n.t("group.status.updated", "Updated output group")
+        : AudioI18n.t("group.status.deleted", "Deleted output group")
+      root.groupFinished(action, !err ? okText
+        : (err.message || (missing
+          ? AudioI18n.t("group.error.missing", "Switch away from the group and make sure every selected output is connected")
+          : AudioI18n.t("group.error.updateFailed", "Could not update output group"))), !!err)
+    }, { mutating: true, timeout: 35000 })
+  }
 
-  PwObjectTracker { objects: root.sinks }
-  PwObjectTracker { objects: root.sources }
-  PwObjectTracker { objects: root.playbackStreams }
-  PwObjectTracker { objects: root.recordingStreams }
+  PwObjectTracker { objects: root.sinks.concat(root.sources, root.playbackStreams, root.recordingStreams) }
 }

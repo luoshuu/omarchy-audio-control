@@ -1,1474 +1,1002 @@
-function isPlaybackStream(node) {
-  try {
-    if (!node || !node.isStream) return false
-    if (node.isSink === true) return true
-    if (node.isSink === false) return false
-
-    var mediaClass = String(node.type || "")
-    return mediaClass.indexOf("Stream/Output/Audio") !== -1
-      || mediaClass.indexOf("AudioOutStream") !== -1
-      || mediaClass.indexOf("Output") !== -1
-  } catch (e) {
-    return false
-  }
+const RE_SEP_G = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff\s]+/g
+const RE_STRICT_MAC = /^(?:[0-9a-f]{12}|(?:[0-9a-f]{2}[:_-]){5}[0-9a-f]{2})$/i
+const RE_UPPER = /[A-Z]/g
+const RE_GROUP_SINK = /^omarchy_audio_group_[0-9a-f]{16}$/
+const RE_DESKTOP = /\.desktop$/i
+const RE_FRIENDLY = /^(?:sof-soundwire|built-?in audio)\s|\s(?:Output|Input)$|\bMicrophones\b/i
+const RE_INTERNAL = /^(?:quickshell(?:-peak-monitor)?$|omarchy_audio_test|omarchy_speaker_tuning|(?:output\.)?omarchy_audio_group_)/
+const RE_HEADPHONES = /headphone|headset|earbud|earphone|airpod/
+const EMPTY_PROPS = Object.freeze({})
+const TABS = { devices: 0, bluetooth: 1, policy: 2, scenes: 3, routing: 4, diagnostics: 5 }
+const KNOWN_STREAMS = { spotify: "Spotify" }
+const ICON_ALIASES = { "chromium-browser": "chromium", "spotify-client": "spotify", discord: "discord" }
+const LABEL_ICONS = { spotify: "spotify", chromium: "chromium" }
+const VOLUME_BANDS = [
+  [126, "level.overdrive", "Overdrive"], [100, "level.concertHall", "Concert hall"],
+  [85, "level.partyMode", "Party mode"], [70, "level.crankedUp", "Cranked up"],
+  [50, "level.steadyGroove", "Steady groove"], [30, "level.easyListening", "Easy listening"],
+  [15, "level.murmur", "Murmur"], [1, "level.whisper", "Whisper"]
+]
+function trText(tr, key, fallback) {
+  if (!tr) return fallback
+  if (typeof tr === "function") return tr(key, fallback)
+  return typeof tr.t === "function" ? tr.t(key, fallback) : fallback
+}
+function trFormat(tr, key, fallback, args) {
+  const tmpl = trText(tr, key, fallback)
+  return String(tmpl).replace(/%([1-9])/g, (m, i) => {
+    const idx = Number(i) - 1
+    return idx >= 0 && idx < args.length ? String(args[idx]) : m
+  })
+}
+function trPlural(tr, key, count, oneFallback, otherFallback) {
+  const fallback = count === 1 ? oneFallback : otherFallback
+  const tmpl = tr && typeof tr === "object" && typeof tr.tn === "function"
+    ? tr.tn(key, count, fallback)
+    : trText(tr, key, fallback)
+  const num = tr && typeof tr === "object" && typeof tr.formatNumber === "function"
+    ? tr.formatNumber(count) : String(count)
+  return String(tmpl).replace(/%1/g, () => num)
 }
 
-function isRecordingStream(node) {
-  try {
-    if (!node || !node.isStream) return false
-    if (node.isSink === false) return true
-    if (node.isSink === true) return false
-
-    var mediaClass = String(node.type || "")
-    return mediaClass.indexOf("Stream/Input/Audio") !== -1
-      || mediaClass.indexOf("AudioInStream") !== -1
-      || mediaClass.indexOf("Input") !== -1
-  } catch (e) {
-    return false
-  }
+const isList = v => !!v && typeof v.length === "number"
+const isPlainObject = v => !!v && typeof v === "object" && !Array.isArray(v)
+const objOrEmpty = v => isPlainObject(v) ? v : EMPTY_PROPS
+const isTrueFlag = v => v === true || v === "true" || v === "1" || v === 1
+const hasOwn = (o, k) => !!o && Object.prototype.hasOwnProperty.call(o, String(k))
+const mapValue = (o, k, fb) => hasOwn(o, k) ? o[String(k)] : fb
+const strictMac = s => RE_STRICT_MAC.test(s) ? s.toLowerCase().replace(/[:_-]/g, "") : ""
+const normalizedBluetoothAddress = v => strictMac(String(v || "").trim())
+const keysMatch = (a, b) => !!a && !!b && (a === b || a.indexOf(b) !== -1 || b.indexOf(a) !== -1)
+const tryOr = (fn, fb) => {
+  try { return fn() } catch (_e) { return fb }
 }
 
+function nonNegative(v) {
+  const n = Number(v)
+  return isFinite(n) && n > 0 ? n : 0
+}
+function clampNumber(v, fb, min, max) {
+  const n = Number(v)
+  return !isFinite(n) ? fb : (n < min ? min : (n > max ? max : n))
+}
+function isDigits(text) {
+  const len = text.length
+  if (len < 1 || len > 20) return false
+  for (let i = 0; i < len; i++) {
+    const c = text.charCodeAt(i)
+    if (c < 48 || c > 57) return false
+  }
+  return true
+}
+function digitString(v) {
+  if (v === undefined || v === null) return ""
+  const t = typeof v === "string" ? v : String(v)
+  return isDigits(t) ? t : ""
+}
+function rawProps(node) {
+  try { return node && node.ready && node.properties ? node.properties : EMPTY_PROPS }
+  catch (e) { return EMPTY_PROPS }
+}
+function takeBounded(arr, maxScan, maxOut, fn) {
+  const out = []
+  if (!isList(arr)) return out
+  for (let i = 0, n = Math.min(arr.length, maxScan); i < n && out.length < maxOut; i++) {
+    const v = fn(arr[i], i)
+    if (v !== undefined) out.push(v)
+  }
+  return out
+}
+const readyAudioNodes = list => Array.isArray(list) ? list.filter(n => tryOr(() => !!n && !!n.audio, false)) : []
+function utf8Exceeds(text, maxBytes) {
+  if (text.length > maxBytes) return true
+  if (text.length * 3 <= maxBytes) return false
+  let bytes = 0
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i)
+    if (c < 0x80) bytes += 1
+    else if (c < 0x800) bytes += 2
+    else if (c >= 0xd800 && c <= 0xdbff && i + 1 < text.length) {
+      bytes += 4
+      i++
+    } else bytes += 3
+    if (bytes > maxBytes) return true
+  }
+  return false
+}
+function wholeNamePattern(pattern) {
+  if (typeof pattern !== "string" || !pattern.length || pattern.length > 256) return null
+  try { return new RegExp("^(?:" + pattern + ")$") }
+  catch (e) { return null }
+}
+// Parse /usr/share/omarchy-platform/audio.json hints with bounded size, count, and pattern length.
+function parsePlatformAudio(text) {
+  const hints = { hidden: [], replaced: [] }
+  if (text === undefined || text === null) return hints
+  const raw = typeof text === "string" ? text : String(text)
+  if (!raw || utf8Exceeds(raw, 65536)) return hints
+  let data = null
+  try { data = JSON.parse(raw) } catch (e) { return hints }
+  if (!isPlainObject(data)) return hints
+  if (Array.isArray(data.hidden)) {
+    for (let i = 0; i < data.hidden.length && i < 256 && hints.hidden.length < 64; i++) {
+      const pattern = wholeNamePattern(data.hidden[i])
+      if (pattern) hints.hidden.push(pattern)
+    }
+  }
+  if (Array.isArray(data.replaced)) {
+    for (let j = 0; j < data.replaced.length && j < 256 && hints.replaced.length < 64; j++) {
+      const entry = data.replaced[j]
+      if (!isPlainObject(entry)) continue
+      const node = wholeNamePattern(entry.node)
+      const by = wholeNamePattern(entry.by)
+      if (node && by) hints.replaced.push({ node, by })
+    }
+  }
+  return hints
+}
+function platformHidesNode(name, hints, nodeNames) {
+  const value = typeof name === "string" ? name : String(name || "")
+  if (!value || !hints || typeof hints !== "object") return false
+  const hidden = Array.isArray(hints.hidden) ? hints.hidden : null
+  if (hidden) {
+    for (let i = 0; i < hidden.length && i < 64; i++) {
+      const pat = hidden[i]
+      if (pat && typeof pat.test === "function" && tryOr(() => pat.test(value), false)) return true
+    }
+  }
+  const replaced = Array.isArray(hints.replaced) ? hints.replaced : null
+  if (replaced && replaced.length > 0 && isList(nodeNames)) {
+    for (let j = 0; j < replaced.length && j < 64; j++) {
+      const entry = replaced[j]
+      if (!entry || !entry.node || !entry.by || typeof entry.node.test !== "function"
+          || typeof entry.by.test !== "function" || !tryOr(() => entry.node.test(value), false)) continue
+      for (let k = 0, limit = Math.min(nodeNames.length, 4096); k < limit; k++) {
+        const other = typeof nodeNames[k] === "string" ? nodeNames[k] : String(nodeNames[k] || "")
+        if (other && other !== value && tryOr(() => entry.by.test(other), false)) return true
+      }
+    }
+  }
+  return false
+}
+function lookupVirtualInput(node, outputs) {
+  if (!node || node.audio || node.isStream === true || node.isSink === true) return null
+  const map = outputs && isPlainObject(outputs.virtualInputs) ? outputs.virtualInputs : null
+  if (!map) return null
+  const id = nodeObjectId(node)
+  if (!id) return null
+  const entry = mapValue(map, id, null)
+  if (!isPlainObject(entry) || entry.known !== true) return null
+  if (entry.id !== undefined && String(entry.id) !== id) return null
+  const name = nodeName(node)
+  const entryName = typeof entry.name === "string" ? entry.name : ""
+  if (!name || entryName !== name) return null
+  if (node.ready === true) {
+    const serial = nodeSerial(node)
+    const entrySerial = digitString(entry.serial)
+    if (!serial || !entrySerial || serial !== entrySerial) return null
+  }
+  return entry
+}
+const virtualInputState = (node, outputs) => tryOr(() =>
+  node && node.ready === true ? lookupVirtualInput(node, outputs) : null, null)
+const readNodeVolume = (node, outputs) => tryOr(() => {
+  if (!node || node.ready !== true) return 0
+  if (node.audio) {
+    const v = Number(node.audio.volume)
+    return isFinite(v) ? v : 0
+  }
+  const vi = virtualInputState(node, outputs)
+  const v = vi ? Number(vi.volume) : 0
+  return isFinite(v) && v >= 0 ? v : 0
+}, 0)
+const readNodeMuted = (node, fb, outputs) => tryOr(() => {
+  if (!node || node.ready !== true) return !!fb
+  if (node.audio) return node.audio.muted === true
+  const vi = virtualInputState(node, outputs)
+  return vi ? vi.muted === true : !!fb
+}, !!fb)
+const nodeStereoBalance = (node, fl, fr, outputs) => tryOr(() => {
+  const a = (node && node.audio) || virtualInputState(node, outputs)
+  if (!a || !isList(a.volumes)) return { available: false, value: 0 }
+  const ch = isList(a.channels) ? a.channels : []
+  let l = -1
+  let r = -1
+  for (let i = 0; i < ch.length && i < 64; i++) {
+    if (ch[i] === fl) l = i
+    else if (ch[i] === fr) r = i
+  }
+  if (l >= 0 && r >= 0 && l < a.volumes.length && r < a.volumes.length)
+    return { available: true, value: balanceValue(a.volumes[l], a.volumes[r]) }
+  return a.volumes.length === 2
+    ? { available: true, value: balanceValue(a.volumes[0], a.volumes[1]) }
+    : { available: false, value: 0 }
+}, { available: false, value: 0 })
+function scrollToItem(scrollArea, item, topPad, botPad, resetTop) {
+  const flick = item && scrollArea ? scrollArea.contentItem : null
+  if (!flick || flick.contentY === undefined) return
+  if (resetTop) return flick.contentY = 0
+  const maxY = Math.max(0, (flick.contentHeight || 0) - flick.height)
+  const top = item.mapToItem(flick.contentItem || flick, 0, 0).y
+  const bot = top + (item.height || 0)
+  if (top < flick.contentY + topPad) flick.contentY = clampNumber(top - topPad, 0, 0, maxY)
+  else if (bot > flick.contentY + flick.height - botPad) flick.contentY = clampNumber(bot + botPad - flick.height, 0, 0, maxY)
+}
+function streamDirectionMatch(node, wantSink, tokens) {
+  try {
+    if (!node || !node.isStream) return false
+    if (node.isSink === wantSink) return true
+    return node.isSink !== !wantSink && tokens.some(t => String(node.type || "").indexOf(t) !== -1)
+  } catch (e) { return false }
+}
+const isPlaybackStream = node => streamDirectionMatch(node, true, ["Stream/Output/Audio", "AudioOutStream", "Output"])
+const isRecordingStream = node => streamDirectionMatch(node, false, ["Stream/Input/Audio", "AudioInStream", "Input"])
 function isAudioSource(node) {
   try {
-    if (!node || node.isStream || node.isSink === true) return false
-
-    var mediaClass = String(node.type || "")
-    if (mediaClass.indexOf("Audio/Source") !== -1
-      || mediaClass.indexOf("AudioSource") !== -1
-      || mediaClass.indexOf("Source") !== -1) return true
-
-    // Quickshell supplies isSink=false for real capture endpoints. Merely
-    // exposing an audio interface is not enough: filter/control nodes can also
-    // have one and must never be presented as microphones.
-    return node.isSink === false && !!node.audio
-  } catch (e) {
-    return false
-  }
+    return !!node && !node.isStream && node.isSink !== true
+      && (String(node.type || "").includes("Source")
+        || (node.isSink === false && !!node.audio)
+        || String(rawProps(node)["media.class"] || "") === "Audio/Source/Virtual")
+  } catch (e) { return false }
 }
-
 function isInternalAudioNode(name, properties) {
   try {
-    var value = String(name || "").trim().toLowerCase()
-    var props = properties && typeof properties === "object" ? properties : {}
-    return value === "quickshell"
-      || value.indexOf("omarchy_audio_test") === 0
-      || value.indexOf("omarchy_speaker_tuning") === 0
-      || value.indexOf("omarchy_audio_group_") === 0
-      || value.indexOf("output.omarchy_audio_group_") === 0
-      || String(props["application.id"] || "") === "ssupt.audio-control"
-  } catch (e) {
-    return false
-  }
+    if (properties && typeof properties === "object" && String(properties["application.id"] || "") === "ssupt.audio-control")
+      return true
+    if (!name) return false
+    const raw = typeof name === "string" ? name : String(name)
+    const c0 = raw.charCodeAt(0)
+    return (c0 === 113 || c0 === 81 || c0 === 111 || c0 === 79 || c0 <= 32 || c0 >= 128) && RE_INTERNAL.test(raw.trim().toLowerCase())
+  } catch (e) { return false }
 }
-
-function isFallbackOutput(node) {
-  var fallback = String(nodeProps(node)["wireplumber.is-fallback"] || "")
-  return nodeName(node) === "auto_null" || fallback === "true" || fallback === "1"
-}
-
-function isMonitorSource(node) {
+const isFallbackOutput = (node, name, props) =>
+  (name !== undefined ? name : nodeName(node)) === "auto_null" || isTrueFlag((props || rawProps(node))["wireplumber.is-fallback"])
+function isMonitorSource(node, name, props) {
   try {
-    if (!node) return false
-    var name = nodeName(node).toLowerCase()
-    var properties = nodeProps(node)
-    return name.endsWith(".monitor")
-      || String(properties["device.class"] || "").toLowerCase() === "monitor"
-  } catch (e) {
+    return !!node && ((name !== undefined ? name : nodeName(node)).toLowerCase().endsWith(".monitor")
+      || String((props || rawProps(node))["device.class"] || "").toLowerCase() === "monitor")
+  } catch (e) { return false }
+}
+const usableInputNode = (node, inputLoopbacks, outputs) => tryOr(() => {
+  if (!node || node.ready !== true || node.isStream === true || node.isSink === true) return false
+  const virtualInput = !node.audio ? virtualInputState(node, outputs) : null
+  if (!node.audio && !virtualInput) return false
+  const name = nodeName(node)
+  const p = rawProps(node)
+  if (!name || (!virtualInput && !isAudioSource(node)) || isMonitorSource(node, name, p) || isInternalAudioNode(name, p))
     return false
+  if (!isTrueFlag(p["bluez5.loopback"])) return true
+  const serial = nodeSerial(node)
+  return !!serial && mapValue(inputLoopbacks, nodeObjectId(node), null) === serial
+}, false)
+const inputPeakSupported = node => tryOr(() => {
+  if (!node || node.audio === null) return false
+  const p = rawProps(node)
+  if (String(p["media.class"] || "") === "Audio/Source/Virtual"
+      || String(p["factory.name"] || "") === "support.null-audio-sink") return false
+  const raw = String(p["audio.position"] || "")
+  const pos = raw ? (raw.match(/"(?:[^"\\]|\\.)*"|[^\s,\[\]]+/g) || []) : []
+  return !pos.length || pos.some(s => !/^AUX\d+$/i.test(s.charCodeAt(0) === 34 ? JSON.parse(s) : s))
+}, false)
+const capturesSinkMonitor = node => tryOr(() => isTrueFlag(rawProps(node)["stream.capture.sink"]), false)
+const microphoneRecordingStreams = streams => Array.isArray(streams) ? streams.filter(s => tryOr(() => {
+  const p = rawProps(s)
+  return !isTrueFlag(p["stream.monitor"]) && p["media.category"] !== "Monitor" && !isTrueFlag(p["stream.capture.sink"])
+}, true)) : []
+function classifyAudioNodes(nodes, platformHints, outputs) {
+  const values = isList(nodes) ? nodes : []
+  const r = { sinks: [], sources: [], playbackStreams: [], recordingStreams: [] }
+  const limit = Math.min(values.length, 4096)
+  const hasHidden = !!platformHints && Array.isArray(platformHints.hidden) && platformHints.hidden.length > 0
+  const hasReplaced = !!platformHints && Array.isArray(platformHints.replaced) && platformHints.replaced.length > 0
+  const hasHints = hasHidden || hasReplaced
+  let nodeNames = null
+  if (hasReplaced) {
+    nodeNames = []
+    for (let i = 0; i < limit; i++) {
+      const nm = nodeName(values[i])
+      if (nm) nodeNames.push(nm)
+    }
   }
-}
-
-function usableInputNode(node, inputLoopbacks) {
-  try {
-    if (!node || node.ready !== true || !node.audio
-        || node.isStream === true || node.isSink === true
-        || nodeName(node) === "" || !isAudioSource(node) || isMonitorSource(node)) return false
-    var props = nodeProps(node)
-    if (isInternalAudioNode(nodeName(node), props)) return false
-    var loopback = String(props["bluez5.loopback"] || "")
-    if (loopback !== "true" && loopback !== "1") return true
-    var serial = nodeSerial(node)
-    return serial !== "" && mapValue(inputLoopbacks, nodeObjectId(node), null) === serial
-  } catch (e) {
-    return false
-  }
-}
-
-// Quickshell's peak capture cannot start on a null-audio-sink presented as a
-// source, nor on a pro-audio source whose channels are all AUX positions: the
-// capture stream asks for standard positions and Quickshell logs an error for
-// every buffer. Keep the source selectable; only omit its input meter.
-function inputPeakSupported(node) {
-  try {
-    if (!node) return false
-    var properties = nodeProps(node)
-    if (String(properties["factory.name"] || "") === "support.null-audio-sink") return false
-    // PipeWire accepts bare SPA-JSON positions and quoted JSON strings.
-    var positions = String(properties["audio.position"] || "")
-      .match(/"(?:[^"\\]|\\.)*"|[^\s,\[\]]+/g) || []
-    return positions.length === 0 || !positions.every(function(position) {
-      if (position.charAt(0) === '"') position = JSON.parse(position)
-      return /^AUX\d+$/i.test(position)
-    })
-  } catch (e) {
-    return false
-  }
-}
-
-function isMonitorStream(node) {
-  try {
-    var properties = nodeProps(node)
-    var monitor = String(properties["stream.monitor"])
-    return monitor === "true" || monitor === "1" || properties["media.category"] === "Monitor"
-  } catch (e) {
-    return false
-  }
-}
-
-function capturesSinkMonitor(node) {
-  try {
-    var capture = String(nodeProps(node)["stream.capture.sink"])
-    return capture === "true" || capture === "1"
-  } catch (e) {
-    return false
-  }
-}
-
-function microphoneRecordingStreams(streams) {
-  var values = Array.isArray(streams) ? streams : []
-  return values.filter(function(node) { return !isMonitorStream(node) && !capturesSinkMonitor(node) })
-}
-
-// Keep PipeWire classification in one place so every surface excludes the
-// plugin's own streams and monitor sources consistently. QML list properties
-// are array-like rather than true Arrays, hence the length-based input check.
-function classifyAudioNodes(nodes) {
-  var values = nodes && typeof nodes.length === "number" ? nodes : []
-  var result = { sinks: [], sources: [], playbackStreams: [], recordingStreams: [] }
-  for (var i = 0; i < values.length && i < 4096; i++) {
+  for (let i = 0; i < limit; i++) {
     try {
-      var node = values[i]
+      const node = values[i]
       if (!node) continue
-      // PipeWire's Pulse compatibility layer exposes module-combine-sink as
-      // both a sink and a live stream. Quickshell therefore reports isStream
-      // on some versions even though this is the user-selectable endpoint.
-      // Recognize only our fully marked endpoint before classifying streams.
-      if (isOutputGroupSink(node) && node.isSink === true) {
-        // An unbound endpoint has no properties yet. Track the exact reserved
-        // name once so PwObjectTracker can bind it, then require all ownership
-        // markers as soon as it becomes ready.
-        if (result.sinks.length < 512
-            && (node.ready !== true || isManagedOutputGroupSink(node)))
-          result.sinks.push(node)
-        continue
+      const name = nodeName(node)
+      const p = rawProps(node)
+      if (hasHints && platformHidesNode(name, platformHints, nodeNames)) continue
+      if (node.isSink === true && name.charCodeAt(0) === 111) {
+        const isGroup = RE_GROUP_SINK.test(name)
+        if (isGroup || name === "omarchy_speaker_tuning") {
+          if ((node.ready !== true || (isGroup ? isManagedOutputGroupSink(node) : p["media.class"] === "Audio/Sink"))
+              && r.sinks.length < 512) r.sinks.push(node)
+          continue
+        }
       }
-      if (nodeName(node) === "omarchy_speaker_tuning" && node.isSink === true
-          && (node.ready !== true || nodeProps(node)["media.class"] === "Audio/Sink")) {
-        if (result.sinks.length < 512) result.sinks.push(node)
-        continue
-      }
+      if (isInternalAudioNode(name, p)) continue
       if (node.isStream) {
-        if (isInternalAudioNode(nodeName(node), nodeProps(node))) continue
-        if (isPlaybackStream(node) && result.playbackStreams.length < 512)
-          result.playbackStreams.push(node)
-        else if (isRecordingStream(node) && result.recordingStreams.length < 512)
-          result.recordingStreams.push(node)
-        continue
-      }
-      if (node.isSink === true && result.sinks.length < 512 && !isFallbackOutput(node)
-          && !isInternalAudioNode(nodeName(node), nodeProps(node))) result.sinks.push(node)
-      else if (result.sources.length < 512 && isAudioSource(node)
-          && !isInternalAudioNode(nodeName(node), nodeProps(node)) && !isMonitorSource(node))
-        result.sources.push(node)
+        if (isPlaybackStream(node) && r.playbackStreams.length < 512) r.playbackStreams.push(node)
+        else if (isRecordingStream(node) && r.recordingStreams.length < 512) r.recordingStreams.push(node)
+      } else if (node.isSink === true) {
+        if (r.sinks.length < 512 && !isFallbackOutput(node, name, p)) r.sinks.push(node)
+      } else if (r.sources.length < 512 && (isAudioSource(node) || !!lookupVirtualInput(node, outputs))
+          && !isMonitorSource(node, name, p)) r.sources.push(node)
     } catch (e) { }
   }
-  return result
+  return r
 }
-
-function listSnapshot(list) {
-  var result = []
-  try {
-    var values = list && typeof list.length === "number" ? list : []
-    for (var i = 0; i < values.length && i < 4096; i++) result.push(values[i])
-  } catch (e) { }
-  return result
+const listSnapshot = list => tryOr(() => takeBounded(list, 4096, 4096, x => x), [])
+function setMapValue(o, k, v) {
+  const key = String(k)
+  if (key === "__proto__") Object.defineProperty(o, key, { value: v, writable: true, enumerable: true, configurable: true })
+  else o[key] = v
 }
-
-// Configuration files contain user- and service-provided strings that become
-// object keys. Plain property lookup is unsafe for names such as "constructor"
-// or "__proto__", because those can resolve through (or mutate) Object's
-// prototype instead of representing a real stored entry.
-function hasOwn(object, key) {
-  return !!object && Object.prototype.hasOwnProperty.call(object, String(key))
+function parseJsonObject(raw, maxLen) {
+  const text = String(raw === undefined || raw === null ? "" : raw)
+  return text.length > maxLen ? null : tryOr(() => objOrEmpty(JSON.parse(text || "{}")), {})
 }
-
-function mapValue(object, key, fallback) {
-  return hasOwn(object, key) ? object[String(key)] : fallback
+function uniqueLast(arr, maxScan, maxOut, fn) {
+  const out = []
+  if (!Array.isArray(arr)) return out
+  const seen = Object.create(null)
+  for (let i = Math.min(arr.length, maxScan) - 1; i >= 0 && out.length < maxOut; i--) {
+    const item = fn(arr[i])
+    if (!item || seen[item[0]]) continue
+    seen[item[0]] = true
+    out.push(item[1])
+  }
+  return out.reverse()
 }
-
-function setMapValue(object, key, value) {
-  Object.defineProperty(object, String(key), {
-    value: value,
-    writable: true,
-    enumerable: true,
-    configurable: true
-  })
+function parseBoundedMap(raw, maxInspect, maxCount, keyFn, valFn) {
+  const out = {}
+  if (!isPlainObject(raw)) return out
+  for (const [k, v] of uniqueLast(Object.keys(raw), maxInspect, maxCount, k => {
+    const nk = keyFn(k)
+    const nv = valFn(raw[k])
+    return nk && nv ? [nk, [nk, nv]] : null
+  })) setMapValue(out, k, v)
+  return out
 }
-
-function boundedSerializedInput(raw, maximumLength) {
-  var text = String(raw === undefined || raw === null ? "" : raw)
-  return text.length <= maximumLength ? text : null
-}
-
-function normalizedBluetoothAddress(value) {
-  return String(value || "").trim().toLowerCase().replace(/[^0-9a-f]/g, "")
-}
-
 function parseAudioPreferences(raw) {
-  var parsed
-  var text = boundedSerializedInput(raw, 1048576)
-  try {
-    parsed = text === null ? {} : JSON.parse(text || "{}")
-  } catch (e) {
-    parsed = {}
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) parsed = {}
-
-  var defaults = parsed.defaults
-  if (!defaults || typeof defaults !== "object" || Array.isArray(defaults)) defaults = {}
-  var rawProfiles = parsed.bluetoothProfiles
-  if (!rawProfiles || typeof rawProfiles !== "object" || Array.isArray(rawProfiles)) rawProfiles = {}
-
-  var profiles = {}
-  var inspectedProfiles = 0
-  for (var address in rawProfiles) {
-    if (inspectedProfiles++ >= 512 || Object.keys(profiles).length >= 128) break
-    if (!hasOwn(rawProfiles, address)) continue
-    var key = normalizedBluetoothAddress(address)
-    var profile = typeof rawProfiles[address] === "string"
-      ? sanitizeIdentifier(rawProfiles[address], 160) : ""
-    if (/^[0-9a-f]{12}$/.test(key) && profile !== "" && !hasOwn(profiles, key))
-      setMapValue(profiles, key, profile)
-  }
-
+  const parsed = parseJsonObject(raw, 1048576) || {}
+  const def = objOrEmpty(parsed.defaults)
   return {
     version: 1,
-    defaults: {
-      output: typeof defaults.output === "string"
-        ? sanitizeIdentifier(defaults.output, 160) : "",
-      input: typeof defaults.input === "string"
-        ? sanitizeIdentifier(defaults.input, 160) : ""
-    },
-    bluetoothProfiles: profiles
+    defaults: { output: sanitizeIdentifier(def.output, 160), input: sanitizeIdentifier(def.input, 160) },
+    bluetoothProfiles: parseBoundedMap(parsed.bluetoothProfiles, 512, 128,
+      a => strictMac(String(a || "")), v => sanitizeIdentifier(v, 160))
   }
 }
-
 function preferredAudioNodeName(preferences, direction, liveNode, nodes) {
-  var defaults = preferences && preferences.defaults
-  var saved = defaults && (direction === "output" || direction === "input")
-    ? String(defaults[direction] || "") : ""
-  var values = nodes && typeof nodes.length === "number" ? nodes : []
-  if (saved !== "") {
-    var savedMatches = 0
-    for (var i = 0; i < values.length && i < 4096; i++) {
-      try {
-        if (nodeName(values[i]) === saved) savedMatches++
-      } catch (e) { }
-      if (savedMatches > 1) break
-    }
-    if (savedMatches === 1) return saved
+  const def = preferences && preferences.defaults
+  const saved = def && (direction === "output" || direction === "input") ? String(def[direction] || "") : ""
+  const liveName = nodeName(liveNode)
+  if (!saved && !liveName) return ""
+  const values = isList(nodes) ? nodes : []
+  let sm = 0
+  let lm = 0
+  for (let i = 0, limit = Math.min(values.length, 4096); i < limit && ((saved && sm < 2) || (liveName && lm < 2)); i++) {
+    const name = nodeName(values[i])
+    if (saved && name === saved) sm++
+    if (liveName && name === liveName) lm++
   }
-
-  // A name is the persisted identity used by the default-device helpers. A
-  // transient duplicate must not make two rows look selected or invite a
-  // mutation the helper will (correctly) reject as ambiguous.
-  var liveName = nodeName(liveNode)
-  if (liveName === "") return ""
-  var liveMatches = 0
-  for (i = 0; i < values.length && i < 4096; i++) {
-    try {
-      if (nodeName(values[i]) === liveName) liveMatches++
-    } catch (e) { }
-    if (liveMatches > 1) return ""
-  }
-  return liveName
+  return saved && sm === 1 ? saved : (liveName && lm <= 1 ? liveName : "")
 }
-
-// Bare shell summons are the same gesture Omarchy uses for its built-in audio
-// pullout. Advanced views must opt in so a cloned replacement does not turn
-// SUPER+CTRL+A into a settings-window shortcut. A recognized tab also counts
-// as an explicit advanced request for companion plugins and old deep links.
 function parseAudioOpenRequest(raw) {
-  var result = { advanced: false, tab: 0 }
-  var text = boundedSerializedInput(raw, 4096)
-  if (text === null) return result
-
-  var parsed
-  try {
-    parsed = JSON.parse(text || "{}")
-  } catch (e) {
-    return result
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return result
-  if (parsed.view === "quick") return result
-
-  var tabs = {
-    devices: 0,
-    bluetooth: 1,
-    policy: 2,
-    scenes: 3,
-    routing: 4,
-    diagnostics: 5
-  }
-  var tabName = typeof parsed.tab === "string" ? parsed.tab : ""
-  var tab = mapValue(tabs, tabName, -1)
-  return {
-    advanced: parsed.view === "advanced" || parsed.advanced === true || tab >= 0,
-    tab: tab >= 0 ? tab : 0
-  }
+  const parsed = parseJsonObject(raw, 4096)
+  const tab = parsed && parsed.view !== "quick" && typeof parsed.tab === "string" ? mapValue(TABS, parsed.tab, -1) : -1
+  return !parsed || parsed.view === "quick" ? { advanced: false, tab: 0 }
+    : { advanced: parsed.view === "advanced" || parsed.advanced === true || tab >= 0, tab: Math.max(0, tab) }
 }
-
-function clampNumber(value, fallback, minimum, maximum) {
-  var number = Number(value)
-  if (!isFinite(number)) return fallback
-  return Math.max(minimum, Math.min(maximum, number))
-}
-
 function sanitizeSceneString(value, fallback, maximumLength) {
-  var text = String(value === undefined || value === null ? "" : value).trim()
-  text = text.replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, " ")
-    .replace(/ +/g, " ").trim()
-  if (text === "") return fallback
-  if (maximumLength) {
-    var chars = Array.from(text)
-    if (chars.length > maximumLength) text = chars.slice(0, maximumLength).join("")
+  if (value === undefined || value === null || value === "") return fallback
+  let text = typeof value === "string" ? value : String(value)
+  const len = text.length
+  if (!len) return fallback
+  const first = text.charCodeAt(0)
+  const last = text.charCodeAt(len - 1)
+  if (first > 32 && first < 127 && last > 32 && last < 127) {
+    let clean = true
+    let prevSpace = false
+    for (let i = 1; i < len - 1; i++) {
+      const c = text.charCodeAt(i)
+      if (c > 32 && c < 127) prevSpace = false
+      else if (c === 32 && !prevSpace) prevSpace = true
+      else {
+        clean = false
+        break
+      }
+    }
+    if (clean) return maximumLength && len > maximumLength ? text.slice(0, maximumLength) : text
   }
-  return text
+  text = text.replace(RE_SEP_G, " ").trim()
+  if (!text) return fallback
+  return maximumLength && text.length > maximumLength ? Array.from(text).slice(0, maximumLength).join("") : text
 }
-
-// Identifiers are passed back to PipeWire and must remain byte-for-byte equal
-// to what it published. Labels can be cleaned for display, but silently
-// trimming, truncating, or replacing characters in a node/profile identifier
-// produces a preference that can never match the live object. Reject those
-// identifiers instead.
 function sanitizeIdentifier(value, maximumLength) {
-  if (typeof value !== "string" || value === ""
-      || (maximumLength && value.length > maximumLength)
-      || /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u2028-\u202e\u2066-\u2069]/.test(value))
-    return ""
+  if (typeof value !== "string" || !value.length) return ""
+  let count = 0
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i)
+    if (c <= 31 || (c >= 127 && (c <= 159 || c === 0x200e || c === 0x200f
+        || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)))) return ""
+    if (c >= 0xd800 && c <= 0xdbff && value.charCodeAt(i + 1) >= 0xdc00 && value.charCodeAt(i + 1) <= 0xdfff) i++
+    if (maximumLength && ++count > maximumLength) return ""
+  }
   return value
 }
-
+function asciiLower(text) {
+  let hasUpper = false
+  let ascii = true
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i)
+    if (c >= 65 && c <= 90) hasUpper = true
+    else if (c >= 128) ascii = false
+  }
+  return !hasUpper ? text : (ascii ? text.toLowerCase() : text.replace(RE_UPPER, ch => ch.toLowerCase()))
+}
 function normalizeAppKey(value) {
-  return sanitizeSceneString(value, "", 120).replace(/[A-Z]/g, function(letter) {
-    return letter.toLowerCase()
+  const cleaned = sanitizeSceneString(value, "", 120)
+  return cleaned ? asciiLower(cleaned) : ""
+}
+function sceneSummary(scene, tr) {
+  if (!scene || typeof scene !== "object") return ""
+  const d = scene.defaults
+  const cnt = (list, key, one, other) => list && list.length > 0 ? trPlural(tr, key, list.length, one, other) : ""
+  const def = d && d.output && d.input ? trText(tr, "scene.summary.defaults", "defaults")
+    : (d && d.output ? trText(tr, "scene.summary.defaultOutput", "default output")
+      : (d && d.input ? trText(tr, "scene.summary.defaultInput", "default input") : ""))
+  return [
+    cnt(scene.devices, "scene.summary.devices", "%1 device", "%1 devices"),
+    def,
+    cnt(scene.ports, "scene.summary.ports", "%1 port", "%1 ports"),
+    cnt(scene.profiles, "scene.summary.profiles", "%1 profile", "%1 profiles")
+  ].filter(Boolean).join(" · ") || trText(tr, "scene.summary.empty", "Empty scene")
+}
+function uniqueIdList(value, maxScan, maxOut, filter) {
+  return uniqueLast(value, maxScan, maxOut, raw => {
+    const entry = sanitizeIdentifier(raw, 160)
+    return entry && (!filter || filter(entry)) ? [entry, entry] : null
   })
 }
-
-function sceneSummary(scene) {
-  if (!scene || typeof scene !== "object") return ""
-  var parts = []
-  var deviceCount = scene.devices ? scene.devices.length : 0
-  if (deviceCount > 0)
-    parts.push(deviceCount + (deviceCount === 1 ? " device" : " devices"))
-  if (scene.defaults && scene.defaults.output && scene.defaults.input)
-    parts.push("defaults")
-  else if (scene.defaults && (scene.defaults.output || scene.defaults.input))
-    parts.push("default " + (scene.defaults.output ? "output" : "input"))
-  var portCount = scene.ports ? scene.ports.length : 0
-  if (portCount > 0)
-    parts.push(portCount + (portCount === 1 ? " port" : " ports"))
-  var profileCount = scene.profiles ? scene.profiles.length : 0
-  if (profileCount > 0)
-    parts.push(profileCount + (profileCount === 1 ? " profile" : " profiles"))
-  if (parts.length === 0) return "Empty scene"
-  return parts.join(" · ")
-}
-
 function parseAudioRules(raw) {
-  var parsed
-  var text = boundedSerializedInput(raw, 1048576)
-  try {
-    parsed = text === null ? {} : JSON.parse(text || "{}")
-  } catch (e) {
-    parsed = {}
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) parsed = {}
-
-  var appRules = []
-  var rawRules = Array.isArray(parsed.appRules) ? parsed.appRules : []
-  var seen = {}
-  for (var i = 0; i < rawRules.length && i < 256 && appRules.length < 64; i++) {
-    var rule = rawRules[i]
-    if (!rule || typeof rule !== "object") continue
-    var app = normalizeAppKey(rule.app)
-    if (rule.direction !== "recording" && rule.direction !== "playback") continue
-    var direction = rule.direction
-    var target = sanitizeIdentifier(rule.target, 160)
-    var ruleKey = direction + ":" + app
-    if (app === "" || target === "" || hasOwn(seen, ruleKey)) continue
-    setMapValue(seen, ruleKey, true)
-    appRules.push({ app: app, direction: direction, target: target })
-  }
-
-  var outputGroups = []
-  var rawGroups = Array.isArray(parsed.outputGroups) ? parsed.outputGroups : []
-  var seenGroupIds = {}
-  var seenGroupNames = {}
-  var seenGroupMembers = {}
-  for (i = 0; i < rawGroups.length && i < 64 && outputGroups.length < 16; i++) {
-    var group = rawGroups[i]
-    if (!group || typeof group !== "object" || Array.isArray(group)) continue
-    var groupId = typeof group.id === "string" && /^[0-9a-f]{16}$/.test(group.id)
-      ? group.id : ""
-    var groupName = sanitizeSceneString(group.name, "", 48)
-    var groupNameKey = normalizeAppKey(groupName)
-    var expectedSink = groupId === "" ? "" : "omarchy_audio_group_" + groupId
-    if (groupId === "" || groupName === "" || group.sink !== expectedSink
-        || hasOwn(seenGroupIds, groupId) || hasOwn(seenGroupNames, groupNameKey)) continue
-
-    var members = []
-    var rawMembers = Array.isArray(group.members) ? group.members : []
-    for (var m = 0; m < rawMembers.length && m < 32 && members.length < 8; m++) {
-      var member = sanitizeIdentifier(rawMembers[m], 160)
-      if (!/^[A-Za-z0-9_.:-]{1,160}$/.test(member)
-          || /^omarchy_audio_group_[0-9a-f]{16}$/.test(member)
-          || members.indexOf(member) !== -1) continue
-      members.push(member)
-    }
-    members.sort()
-    var memberKey = members.join("\u001f")
-    if (members.length < 2 || hasOwn(seenGroupMembers, memberKey)) continue
-    setMapValue(seenGroupIds, groupId, true)
-    setMapValue(seenGroupNames, groupNameKey, true)
-    setMapValue(seenGroupMembers, memberKey, true)
-    outputGroups.push({
-      id: groupId,
-      name: groupName,
-      sink: expectedSink,
-      members: members
-    })
-  }
-
-  var devices = parsed.devices && typeof parsed.devices === "object" && !Array.isArray(parsed.devices)
-    ? parsed.devices : {}
-  var aliases = {}
-  if (devices.aliases && typeof devices.aliases === "object" && !Array.isArray(devices.aliases)) {
-    var inspectedAliases = 0
-    for (var nodeName in devices.aliases) {
-      if (inspectedAliases++ >= 256 || Object.keys(aliases).length >= 128) break
-      if (!hasOwn(devices.aliases, nodeName)) continue
-      var alias = sanitizeSceneString(devices.aliases[nodeName], "", 80)
-      var key = sanitizeIdentifier(nodeName, 160)
-      if (key !== "" && alias !== "") setMapValue(aliases, key, alias)
-    }
-  }
-
-  function stringList(value, maximum) {
-    var out = []
-    var rawList = Array.isArray(value) ? value : []
-    for (var j = 0; j < rawList.length && j < 256 && out.length < maximum; j++) {
-      var entry = sanitizeIdentifier(rawList[j], 160)
-      if (entry !== "" && out.indexOf(entry) === -1) out.push(entry)
-    }
-    return out
-  }
-
+  const parsed = parseJsonObject(raw, 1048576) || {}
+  const seen = Object.create(null)
+  const appRules = uniqueLast(parsed.appRules, 256, 64, rule => {
+    if (!rule || typeof rule !== "object" || (rule.direction !== "recording" && rule.direction !== "playback")) return null
+    const app = normalizeAppKey(rule.app)
+    const target = sanitizeIdentifier(rule.target, 160)
+    return app && target ? [rule.direction + ":" + app, { app, direction: rule.direction, target }] : null
+  })
+  const outputGroups = Array.isArray(parsed.outputGroups) ? takeBounded(parsed.outputGroups, 64, 16, group => {
+    if (!isPlainObject(group)) return undefined
+    const gid = typeof group.id === "string" && /^[0-9a-f]{16}$/.test(group.id) ? group.id : ""
+    const gname = sanitizeSceneString(group.name, "", 48)
+    const gkey = "n:" + asciiLower(gname)
+    const sink = gid ? "omarchy_audio_group_" + gid : ""
+    if (!gid || !gname || group.sink !== sink || seen["i:" + gid] || seen[gkey]) return undefined
+    const members = uniqueIdList(group.members, 32, 32, m => /^[A-Za-z0-9_.:-]{1,160}$/.test(m) && !RE_GROUP_SINK.test(m)).sort()
+    const mkey = "m:" + members.join("\u001f")
+    if (members.length < 2 || members.length > 8 || seen[mkey]) return undefined
+    seen["i:" + gid] = seen[gkey] = seen[mkey] = true
+    return { id: gid, name: gname, sink, members }
+  }) : []
+  const devices = objOrEmpty(parsed.devices)
   return {
-    version: 1,
-    appRules: appRules,
-    outputGroups: outputGroups,
+    version: 1, appRules, outputGroups,
     devices: {
-      aliases: aliases,
-      favorites: stringList(devices.favorites, 64),
-      hidden: stringList(devices.hidden, 64)
+      aliases: parseBoundedMap(devices.aliases, 256, 128, k => sanitizeIdentifier(k, 160), v => sanitizeSceneString(v, "", 80)),
+      favorites: uniqueIdList(devices.favorites, 256, 64),
+      hidden: uniqueIdList(devices.hidden, 256, 64)
     }
   }
 }
 
 function outputGroupForSink(groups, sinkName) {
-  var values = Array.isArray(groups) ? groups : []
-  var name = sanitizeIdentifier(sinkName, 160)
-  if (name === "") return null
-  for (var i = 0; i < values.length && i < 64; i++) {
-    var group = values[i]
-    if (group && group.sink === name) return group
-  }
-  return null
+  const name = sanitizeIdentifier(sinkName, 160)
+  return name && Array.isArray(groups) ? groups.slice(0, 64).find(g => g && g.sink === name) || null : null
 }
-
-// Pick a deterministic physical destination when a selected output group is
-// degraded. A duplicated live name is deliberately skipped: changing a
-// default by name in that state could address the wrong PipeWire object.
 function outputGroupFallbackMember(group, liveSinkNames) {
-  var members = group && Array.isArray(group.members) ? group.members : []
-  var live = Array.isArray(liveSinkNames) ? liveSinkNames : []
-  for (var i = 0; i < members.length && i < 8; i++) {
-    var member = sanitizeIdentifier(members[i], 160)
-    if (member === "" || isOutputGroupSink(member)) continue
-    var matches = 0
-    for (var j = 0; j < live.length && j < 512; j++) {
-      if (live[j] !== member) continue
-      matches++
-      if (matches > 1) break
-    }
-    if (matches === 1) return member
+  const members = group && Array.isArray(group.members) ? group.members : []
+  const live = Array.isArray(liveSinkNames) ? liveSinkNames : []
+  if (!members.length || !live.length) return ""
+  const counts = Object.create(null)
+  for (let i = 0; i < live.length && i < 512; i++)
+    if (typeof live[i] === "string") counts[live[i]] = (counts[live[i]] || 0) + 1
+  for (let i = 0; i < members.length && i < 8; i++) {
+    const m = sanitizeIdentifier(members[i], 160)
+    if (m && !RE_GROUP_SINK.test(m) && counts[m] === 1) return m
   }
   return ""
 }
-
-function isOutputGroupSink(value) {
-  var name = typeof value === "string" ? value : nodeName(value)
-  return /^omarchy_audio_group_[0-9a-f]{16}$/.test(String(name || ""))
-}
-
+const isOutputGroupSink = v => RE_GROUP_SINK.test(String(typeof v === "string" ? v : nodeName(v) || ""))
 function isManagedOutputGroupSink(node) {
-  try {
-    if (!node || node.isSink !== true || !isOutputGroupSink(node)) return false
-    var name = nodeName(node)
-    var groupId = name.substring("omarchy_audio_group_".length)
-    var properties = nodeProps(node)
-    var virtualValue = String(properties["node.virtual"] || "").toLowerCase()
-    return String(properties["application.id"] || "") === "ssupt.audio-control"
-      && String(properties["omarchy.audio.group.id"] || "") === groupId
-      && (virtualValue === "true" || virtualValue === "1")
-  } catch (e) {
-    return false
-  }
+  return tryOr(() => {
+    const name = node && node.isSink === true ? nodeName(node) : ""
+    const p = RE_GROUP_SINK.test(name) ? rawProps(node) : null
+    if (!p || !isTrueFlag(p["node.virtual"])) return false
+    const owner = String(p["application.id"] || "")
+    const gid = String(p["omarchy.audio.group.id"] || "")
+    const desc = String(p["node.description"] || p["device.description"] || node.description || "")
+    return (owner === "ssupt.audio-control" && gid === name.substring(20))
+      || (owner === "" && gid === "" && desc === "Omarchy_Output_Group")
+  }, false)
 }
-
-function isOutputGroupMemberSink(node) {
-  try {
-    if (!node || node.ready !== true || node.isSink !== true || node.isStream === true
-        || isOutputGroupSink(node)) return false
-    var properties = nodeProps(node)
-    var virtualValue = String(properties["node.virtual"] || "").toLowerCase()
-    var deviceClass = String(properties["device.class"] || "").toLowerCase()
-    var factoryName = String(properties["factory.name"] || "").toLowerCase()
-    return virtualValue !== "true" && virtualValue !== "1"
-      && deviceClass !== "filter" && deviceClass !== "monitor"
-      && factoryName.indexOf("null-audio-sink") === -1
-      && factoryName.indexOf("filter-chain") === -1
-      && String(properties["application.id"] || "") !== "ssupt.audio-control"
-  } catch (e) {
-    return false
-  }
-}
-
-// Case-insensitive lookup: rules are matched against the labels applications
-// publish, and those spellings vary across launches.
+const isOutputGroupMemberSink = node => tryOr(() => {
+  if (!node || node.ready !== true || node.isSink !== true || node.isStream === true || isOutputGroupSink(node)) return false
+  const p = rawProps(node)
+  const cls = String(p["device.class"] || "").toLowerCase()
+  const fac = String(p["factory.name"] || "").toLowerCase()
+  return !isTrueFlag(p["node.virtual"]) && cls !== "filter" && cls !== "monitor"
+    && !fac.includes("null-audio-sink") && !fac.includes("filter-chain")
+    && String(p["application.id"] || "") !== "ssupt.audio-control"
+}, false)
 function findAppRule(rules, direction, appKey) {
-  var key = normalizeAppKey(appKey)
-  if (key === "") return null
-  var values = Array.isArray(rules) ? rules : []
-  for (var i = 0; i < values.length && i < 256; i++)
-    if (values[i].direction === direction && values[i].app === key) return values[i]
-  return null
+  const key = normalizeAppKey(appKey)
+  return key && Array.isArray(rules) ? rules.slice(0, 256).find(r => r.direction === direction && r.app === key) || null : null
 }
-
 function availableRuleApplicationLabels(playbackStreams, recordingStreams, rules) {
-  var candidates = []
-
-  function consider(node, direction) {
-    try {
-      if (!node || node.ready !== true || !node.audio) return
-      var label = sanitizeSceneString(rawStreamLabel(node), "", 120)
-      if (label === "") return
-      var key = normalizeAppKey(label)
-      var candidate = null
-      for (var i = 0; i < candidates.length && i < 512; i++) {
-        if (candidates[i].key === key) {
-          candidate = candidates[i]
-          break
+  const candidates = []
+  const byKey = Object.create(null)
+  const scan = (src, dir) => {
+    const values = isList(src) ? src : []
+    for (let i = 0; i < values.length && i < 512; i++) {
+      try {
+        const node = values[i]
+        if (!node || node.ready !== true || !node.audio) continue
+        const label = sanitizeSceneString(rawStreamLabel(node), "", 120)
+        if (!label) continue
+        const key = asciiLower(label)
+        let cand = byKey[key]
+        if (!cand) {
+          if (candidates.length >= 512) continue
+          cand = byKey[key] = { key, label, playback: false, recording: false }
+          candidates.push(cand)
         }
-      }
-      if (!candidate && candidates.length < 512) {
-        candidate = { key: key, label: label, playback: false, recording: false }
-        candidates.push(candidate)
-      }
-      if (!candidate) return
-      candidate[direction] = true
-    } catch (e) { }
+        cand[dir] = true
+      } catch (e) { }
+    }
   }
-
-  var playback = playbackStreams && typeof playbackStreams.length === "number"
-    ? playbackStreams : []
-  var recording = recordingStreams && typeof recordingStreams.length === "number"
-    ? recordingStreams : []
-  var i
-  for (i = 0; i < playback.length && i < 512; i++) consider(playback[i], "playback")
-  for (i = 0; i < recording.length && i < 512; i++) consider(recording[i], "recording")
-
-  var available = []
-  for (i = 0; i < candidates.length && i < 512 && available.length < 512; i++) {
-    var value = candidates[i]
-    if ((value.playback && !findAppRule(rules, "playback", value.key))
-        || (value.recording && !findAppRule(rules, "recording", value.key)))
-      available.push(value.label)
-  }
-  return available
+  scan(playbackStreams, "playback")
+  scan(recordingStreams, "recording")
+  const ruleSet = Object.create(null)
+  const rawRules = Array.isArray(rules) ? rules : []
+  for (let r = 0; r < rawRules.length && r < 256; r++)
+    if (rawRules[r] && (rawRules[r].direction === "playback" || rawRules[r].direction === "recording"))
+      ruleSet[rawRules[r].direction + ":" + rawRules[r].app] = true
+  return candidates.filter(c => (c.playback && !ruleSet["playback:" + c.key])
+    || (c.recording && !ruleSet["recording:" + c.key])).map(c => c.label)
 }
-
 function deviceSortComparator(favorites) {
-  var values = Array.isArray(favorites) ? favorites : []
-  return function(a, b) {
-    var aKey = ""
-    var bKey = ""
-    try { aKey = String(a && typeof a === "object" ? a.name || "" : a || "") }
-    catch (e) { }
-    try { bKey = String(b && typeof b === "object" ? b.name || "" : b || "") }
-    catch (e) { }
-    var ra = values.indexOf(aKey)
-    var rb = values.indexOf(bKey)
-    var fa = ra >= 0 ? 0 : 1
-    var fb = rb >= 0 ? 0 : 1
-    if (fa !== fb) return fa - fb
-    if (fa === 0 && ra !== rb) return ra - rb
-    return 0
+  const ranks = Object.create(null)
+  if (Array.isArray(favorites))
+    for (let i = 0; i < favorites.length; i++) if (ranks[String(favorites[i])] === undefined) ranks[String(favorites[i])] = i
+  const keyOf = x => { try { return String(x && typeof x === "object" ? x.name || "" : x || "") } catch (e) { return "" } }
+  return (a, b) => {
+    const ra = ranks[keyOf(a)]
+    const rb = ranks[keyOf(b)]
+    return ra === undefined && rb === undefined ? 0 : (ra === undefined ? 1 : (rb === undefined ? -1 : ra - rb))
   }
 }
 
-function emptyAudioDiagnostics() {
-  return {
-    version: 1,
-    generatedAt: "",
-    healthy: false,
-    versions: { plugin: "", pipewire: "", wireplumber: "" },
-    graph: {
-      available: false,
-      active: false,
-      source: "configured",
-      rate: 0,
-      quantum: 0,
-      latencyMs: 0,
-      loadPercent: -1,
-      errors: 0,
-      activeNodes: 0
-    },
-    defaults: { output: "", input: "" },
-    services: [],
-    devices: [],
-    routes: [],
-    capabilities: {
-      speakerTest: false,
-      supportReport: false,
-      clipboard: false,
-      recovery: false,
-      topology: false
-    },
-    warnings: []
-  }
-}
-
-// Service snapshots have already crossed the bounded JSON transport. Normalize
-// their objects directly rather than stringify and parse a second full report.
+const emptyAudioDiagnostics = () => ({
+  version: 1, generatedAt: "", healthy: false,
+  versions: { plugin: "", pipewire: "", wireplumber: "" },
+  graph: { available: false, active: false, source: "configured", rate: 0, quantum: 0, latencyMs: 0, loadPercent: -1, errors: 0, activeNodes: 0 },
+  defaults: { output: "", input: "" }, services: [], devices: [], routes: [],
+  capabilities: { speakerTest: false, supportReport: false, clipboard: false, recovery: false, topology: false },
+  warnings: []
+})
 function normalizeAudioDiagnostics(parsed) {
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)
-      || parsed.version !== 1 || !parsed.graph || typeof parsed.graph !== "object"
+  if (!isPlainObject(parsed) || parsed.version !== 1 || !parsed.graph || typeof parsed.graph !== "object"
       || !Array.isArray(parsed.services) || !Array.isArray(parsed.devices)
       || !Array.isArray(parsed.routes) || !Array.isArray(parsed.warnings))
     return { valid: false, value: emptyAudioDiagnostics() }
-
-  var value = emptyAudioDiagnostics()
-  value.generatedAt = sanitizeSceneString(parsed.generatedAt, "", 64)
-  value.healthy = parsed.healthy === true
-
-  var versions = parsed.versions && typeof parsed.versions === "object"
-    ? parsed.versions : {}
-  value.versions = {
-    plugin: sanitizeSceneString(versions.plugin, "", 32),
-    pipewire: sanitizeSceneString(versions.pipewire, "", 32),
-    wireplumber: sanitizeSceneString(versions.wireplumber, "", 32)
-  }
-
-  var graph = parsed.graph && typeof parsed.graph === "object" ? parsed.graph : {}
-  value.graph = {
-    available: graph.available === true,
-    active: graph.active === true,
-    source: graph.source === "active" ? "active" : "configured",
-    rate: Math.round(clampNumber(graph.rate, 0, 0, 768000)),
-    quantum: Math.round(clampNumber(graph.quantum, 0, 0, 1048576)),
-    latencyMs: clampNumber(graph.latencyMs, 0, 0, 60000),
-    loadPercent: clampNumber(graph.loadPercent, -1, -1, 100000),
-    errors: Math.round(clampNumber(graph.errors, 0, 0, 1000000000)),
-    activeNodes: Math.round(clampNumber(graph.activeNodes, 0, 0, 1000000))
-  }
-
-  var defaults = parsed.defaults && typeof parsed.defaults === "object"
-    ? parsed.defaults : {}
-  value.defaults = {
-    output: sanitizeIdentifier(defaults.output, 240),
-    input: sanitizeIdentifier(defaults.input, 240)
-  }
-
-  var rawServices = Array.isArray(parsed.services) ? parsed.services : []
-  for (var i = 0; i < rawServices.length && i < 32 && value.services.length < 8; i++) {
-    var service = rawServices[i]
-    if (!service || typeof service !== "object") continue
-    var serviceName = sanitizeSceneString(service.name, "", 80)
-    if (serviceName === "") continue
-    value.services.push({
-      name: serviceName,
-      label: sanitizeSceneString(service.label, serviceName, 80),
-      loadState: sanitizeSceneString(service.loadState, "unknown", 32),
-      activeState: sanitizeSceneString(service.activeState, "unknown", 32),
-      subState: sanitizeSceneString(service.subState, "unknown", 32),
-      active: service.active === true,
-      restarts: Math.round(clampNumber(service.restarts, 0, 0, 1000000))
-    })
-  }
-
-  var rawDevices = Array.isArray(parsed.devices) ? parsed.devices : []
-  for (var j = 0; j < rawDevices.length && j < 256 && value.devices.length < 64; j++) {
-    var device = rawDevices[j]
-    if (!device || typeof device !== "object") continue
-    if (device.direction !== "input" && device.direction !== "output") continue
-    var deviceName = sanitizeSceneString(device.name, "", 240)
-    var label = sanitizeSceneString(device.label, deviceName, 160)
-    if (deviceName === "" || label === "") continue
-    value.devices.push({
-      direction: device.direction,
-      name: deviceName,
-      label: label,
-      state: sanitizeSceneString(device.state, "unknown", 32),
-      format: sanitizeSceneString(device.format, "", 96),
-      channelMap: sanitizeSceneString(device.channelMap, "", 240),
-      channels: Math.round(clampNumber(device.channels, 0, 0, 64)),
-      port: sanitizeSceneString(device.port, "", 160),
-      profile: sanitizeSceneString(device.profile, "", 160),
-      codec: sanitizeSceneString(device.codec, "", 64),
-      bluetooth: device.bluetooth === true,
-      default: device.default === true
-    })
-  }
-
-  var rawRoutes = Array.isArray(parsed.routes) ? parsed.routes : []
-  for (var k = 0; k < rawRoutes.length && k < 256 && value.routes.length < 64; k++) {
-    var route = rawRoutes[k]
-    if (!route || typeof route !== "object" || !Array.isArray(route.labels)) continue
-    if (route.direction !== "recording" && route.direction !== "playback") continue
-    var labels = []
-    for (var l = 0; l < route.labels.length && labels.length < 16; l++) {
-      var routeLabel = sanitizeSceneString(route.labels[l], "", 160)
-      if (routeLabel !== "" && labels[labels.length - 1] !== routeLabel)
-        labels.push(routeLabel)
+  const str = sanitizeSceneString
+  const ic = (v, max) => Math.round(clampNumber(v, 0, 0, max))
+  const ver = objOrEmpty(parsed.versions)
+  const g = parsed.graph
+  const def = objOrEmpty(parsed.defaults)
+  const caps = objOrEmpty(parsed.capabilities)
+  const seenW = Object.create(null)
+  return {
+    valid: true,
+    value: {
+      version: 1, generatedAt: str(parsed.generatedAt, "", 64), healthy: parsed.healthy === true,
+      versions: { plugin: str(ver.plugin, "", 32), pipewire: str(ver.pipewire, "", 32), wireplumber: str(ver.wireplumber, "", 32) },
+      graph: {
+        available: g.available === true, active: g.active === true, source: g.source === "active" ? "active" : "configured",
+        rate: ic(g.rate, 768000), quantum: ic(g.quantum, 1048576), latencyMs: clampNumber(g.latencyMs, 0, 0, 60000),
+        loadPercent: clampNumber(g.loadPercent, -1, -1, 100000), errors: ic(g.errors, 1000000000), activeNodes: ic(g.activeNodes, 1000000)
+      },
+      defaults: { output: sanitizeIdentifier(def.output, 240), input: sanitizeIdentifier(def.input, 240) },
+      capabilities: {
+        speakerTest: caps.speakerTest === true, supportReport: caps.supportReport === true,
+        clipboard: caps.clipboard === true, recovery: caps.recovery === true, topology: caps.topology === true
+      },
+      services: takeBounded(parsed.services, 32, 8, s => {
+        const sn = s && typeof s === "object" ? str(s.name, "", 80) : ""
+        return sn ? {
+          name: sn, label: str(s.label, sn, 80), loadState: str(s.loadState, "unknown", 32),
+          activeState: str(s.activeState, "unknown", 32), subState: str(s.subState, "unknown", 32),
+          active: s.active === true, restarts: ic(s.restarts, 1000000)
+        } : undefined
+      }),
+      devices: takeBounded(parsed.devices, 256, 64, d => {
+        if (!d || typeof d !== "object" || (d.direction !== "input" && d.direction !== "output")) return undefined
+        const dn = str(d.name, "", 240)
+        const dl = str(d.label, dn, 160)
+        return dn && dl ? {
+          direction: d.direction, name: dn, label: dl, state: str(d.state, "unknown", 32),
+          format: str(d.format, "", 96), channelMap: str(d.channelMap, "", 240), channels: ic(d.channels, 64),
+          port: str(d.port, "", 160), profile: str(d.profile, "", 160), codec: str(d.codec, "", 64),
+          bluetooth: d.bluetooth === true, default: d.default === true
+        } : undefined
+      }),
+      routes: takeBounded(parsed.routes, 256, 64, rt => {
+        if (!rt || typeof rt !== "object" || !Array.isArray(rt.labels)
+            || (rt.direction !== "recording" && rt.direction !== "playback")) return undefined
+        const labels = []
+        for (let l = 0; l < rt.labels.length && labels.length < 16; l++) {
+          const rl = str(rt.labels[l], "", 160)
+          if (rl && labels[labels.length - 1] !== rl) labels.push(rl)
+        }
+        return labels.length >= 2 ? { direction: rt.direction, labels } : undefined
+      }),
+      warnings: takeBounded(parsed.warnings, 128, 32, raw => {
+        const w = str(raw, "", 240)
+        if (!w || seenW[w]) return undefined
+        seenW[w] = true
+        return w
+      })
     }
-    if (labels.length < 2) continue
-    value.routes.push({
-      direction: route.direction,
-      labels: labels
-    })
   }
-
-  var capabilities = parsed.capabilities && typeof parsed.capabilities === "object"
-    ? parsed.capabilities : {}
-  value.capabilities = {
-    speakerTest: capabilities.speakerTest === true,
-    supportReport: capabilities.supportReport === true,
-    clipboard: capabilities.clipboard === true,
-    recovery: capabilities.recovery === true,
-    topology: capabilities.topology === true
-  }
-
-  var rawWarnings = Array.isArray(parsed.warnings) ? parsed.warnings : []
-  for (var m = 0; m < rawWarnings.length && m < 128 && value.warnings.length < 32; m++) {
-    var warning = sanitizeSceneString(rawWarnings[m], "", 240)
-    if (warning !== "" && value.warnings.indexOf(warning) === -1)
-      value.warnings.push(warning)
-  }
-
-  return { valid: true, value: value }
 }
 
 function balanceValue(left, right) {
-  var l = Number(left)
-  var r = Number(right)
-  if (!isFinite(l) || l < 0) l = 0
-  if (!isFinite(r) || r < 0) r = 0
-  var peak = Math.max(l, r)
-  if (peak === 0) return 0
-  return r >= l ? 1 - l / peak : -(1 - r / peak)
+  const l = nonNegative(left)
+  const r = nonNegative(right)
+  const peak = Math.max(l, r)
+  return peak === 0 ? 0 : (r >= l ? 1 - l / peak : -(1 - r / peak))
 }
-
 function audioMeterLevel(peaks, volumes, peak, volume, muted) {
   if (muted) return 0
-
-  var peakValues = peaks && typeof peaks.length === "number" ? peaks : []
-  var volumeValues = volumes && typeof volumes.length === "number" ? volumes : []
-  var level = 0
-
-  // PwNodePeakMonitor deliberately removes each channel's node volume from
-  // its peaks. Reapply those volumes so the meter represents the signal that
-  // actually leaves the application, including channel balance.
-  if (peakValues.length > 0 && peakValues.length <= 64
-      && peakValues.length === volumeValues.length) {
-    for (var i = 0; i < peakValues.length && i < 64; i++) {
-      var channelPeak = Number(peakValues[i])
-      var channelVolume = Number(volumeValues[i])
-      if (!isFinite(channelPeak) || channelPeak < 0) channelPeak = 0
-      if (!isFinite(channelVolume) || channelVolume < 0) channelVolume = 0
-      level = Math.max(level, channelPeak * channelVolume)
-    }
-  } else {
-    var maximumPeak = Number(peak)
-    var averageVolume = Number(volume)
-    if (!isFinite(maximumPeak) || maximumPeak < 0) maximumPeak = 0
-    if (!isFinite(averageVolume) || averageVolume < 0) averageVolume = 0
-    level = maximumPeak * averageVolume
-  }
-
-  return Math.max(0, Math.min(1, level))
+  let level = 0
+  if (isList(peaks) && isList(volumes) && peaks.length > 0 && peaks.length <= 64 && peaks.length === volumes.length)
+    for (let i = 0; i < peaks.length; i++) level = Math.max(level, nonNegative(peaks[i]) * nonNegative(volumes[i]))
+  else level = nonNegative(peak) * nonNegative(volume)
+  return Math.min(1, level)
 }
-
-function outputVolumeName(volume, muted) {
-  if (muted) return "Muted"
-  var numericVolume = Number(volume)
-  if (!isFinite(numericVolume) || numericVolume < 0) numericVolume = 0
-  var p = Math.round(numericVolume * 100)
-  if (p === 0) return "Silenced"
-  if (p > 125) return "Overdrive"
-  if (p >= 100) return "Concert hall"
-  if (p >= 85) return "Party mode"
-  if (p >= 70) return "Cranked up"
-  if (p >= 50) return "Steady groove"
-  if (p >= 30) return "Easy listening"
-  if (p >= 15) return "Murmur"
-  return "Whisper"
+function outputVolumeName(volume, muted, tr) {
+  if (muted) return trText(tr, "level.muted", "Muted")
+  const p = Math.round(nonNegative(volume) * 100)
+  const band = VOLUME_BANDS.find(b => p >= b[0])
+  return band ? trText(tr, band[1], band[2]) : trText(tr, "level.silenced", "Silenced")
 }
-
-function liveOutputNode(nodes, identity) {
-  if (!nodes || nodes.length > 4096 || !identity || !identity.serial) return null
-  var match = null
-  for (var i = 0; i < nodes.length; i++) {
-    var node = nodes[i]
-    if (nodeObjectId(node) !== String(identity.id)) continue
-    try {
-      if (match || nodeSerial(node) !== identity.serial || node.ready !== true
-          || node.isSink !== true || !node.audio || isFallbackOutput(node)) return null
-      match = node
-    } catch (_error) { return null }
+function uniqueNodeById(nodes, wantId) {
+  if (!nodes || nodes.length > 4096 || !wantId) return null
+  let match = null
+  for (let i = 0; i < nodes.length; i++) {
+    if (!nodes[i] || nodeObjectId(nodes[i]) !== wantId) continue
+    if (match) return null
+    match = nodes[i]
   }
   return match
 }
-
+const liveOutputNode = (nodes, identity) => identity && identity.serial ? tryOr(() => {
+  const node = uniqueNodeById(nodes, String(identity.id))
+  return node && nodeSerial(node) === identity.serial && node.ready === true
+    && node.isSink === true && !!node.audio && !isFallbackOutput(node) ? node : null
+}, null) : null
+const validVolumeResolution = o => o && o.volume && o.volume.source && o.volume.target
+  && o.volume.source.generation === o.volume.target.generation ? o.volume : null
 function outputDefaultNode(nodes, selected, outputs) {
-  var live = liveOutputNode(nodes, { id: nodeObjectId(selected), serial: nodeSerial(selected) })
-  if (live) return live
-  // The backend can confirm a new default before Quickshell resolves it.
-  var resolved = outputs && outputs.volume
-  if (!resolved || !resolved.source || !resolved.target
-      || resolved.source.generation !== resolved.target.generation) return null
-  return liveOutputNode(nodes, resolved.source)
+  return liveOutputNode(nodes, { id: nodeObjectId(selected), serial: nodeSerial(selected) })
+    || (validVolumeResolution(outputs) ? liveOutputNode(nodes, outputs.volume.source) : null)
 }
-
 function outputVolumeNode(nodes, selected, outputs) {
-  var resolved = outputs && outputs.volume
-  if (!resolved || !selected || !resolved.source || !resolved.target) return selected
-  var source = resolved.source
-  var target = resolved.target
-  if (source.generation !== target.generation || nodeObjectId(selected) !== String(source.id)
-      || nodeSerial(selected) !== source.serial) return selected
-  return liveOutputNode(nodes, target) || selected
+  const res = validVolumeResolution(outputs)
+  return res && selected && nodeObjectId(selected) === String(res.source.id) && nodeSerial(selected) === res.source.serial
+    ? (liveOutputNode(nodes, res.target) || selected) : selected
 }
+const isMutableAudioNode = (nodes, node, outputs) => tryOr(() =>
+  !!node && node.ready === true && (!!node.audio || !!virtualInputState(node, outputs))
+    && uniqueNodeById(nodes, nodeObjectId(node)) === node, false)
 
-function audioProfileLabel(profile, bluetooth) {
-  if (!profile) return "Unknown"
-  if (profile.value === "off") return "Off"
-  var description = sanitizeSceneString(profile.label || profile.value, "Unknown", 160)
-  if (!bluetooth) return description
-
-  var codecMatch = description.match(/codec\s+([^\)]+)/i)
-  var codec = codecMatch ? codecMatch[1].toUpperCase() : ""
-  if (codec === "MSBC") codec = "mSBC"
-  if (Number(profile.sources || 0) > 0)
-    return "Headset" + (codec ? " (" + codec + ", microphone)" : " (microphone)")
-  if (Number(profile.sinks || 0) > 0)
-    return "High fidelity" + (codec ? " (" + codec + ", no microphone)" : " (no microphone)")
-  return description
-}
-
-function audioProfileOptions(card) {
-  // Repeater delegates expose nested QML sequence values as array-like
-  // objects, so accept any indexed profile collection with a length.
-  if (!card || !card.profiles || typeof card.profiles.length !== "number") return []
-  var options = []
-  for (var i = 0; i < card.profiles.length && i < 256 && options.length < 64; i++) {
-    var profile = card.profiles[i]
-    options.push({
-      value: profile.value,
-      label: audioProfileLabel(profile, card.bluetooth)
-    })
+function audioProfileLabel(profile, bluetooth, tr) {
+  if (!profile) return trText(tr, "common.unknown", "Unknown")
+  if (profile.value === "off") return trText(tr, "profile.off", "Off")
+  const desc = sanitizeSceneString(profile.label || profile.value, trText(tr, "common.unknown", "Unknown"), 160)
+  if (!bluetooth) return desc
+  const m = desc.match(/codec\s+([^\)]+)/i)
+  const codec = m ? (m[1].toUpperCase() === "MSBC" ? "mSBC" : m[1].toUpperCase()) : ""
+  if (Number(profile.sources || 0) > 0) {
+    return codec ? trFormat(tr, "profile.headsetWithCodec", "Headset (%1, microphone)", [codec])
+      : trText(tr, "profile.headset", "Headset (microphone)")
   }
-  return options
+  if (Number(profile.sinks || 0) > 0) {
+    return codec ? trFormat(tr, "profile.highFidelityWithCodec", "High fidelity (%1, no microphone)", [codec])
+      : trText(tr, "profile.highFidelity", "High fidelity (no microphone)")
+  }
+  return desc
 }
-
-function audioCardsByBluetooth(cards, bluetooth) {
-  var values = Array.isArray(cards) ? cards : []
-  var filtered = []
-  for (var i = 0; i < values.length && i < 256 && filtered.length < 64; i++)
-    if (values[i] && values[i].bluetooth === bluetooth) filtered.push(values[i])
-  return filtered
-}
-
+const audioProfileOptions = (card, tr) => card && isList(card.profiles)
+  ? takeBounded(card.profiles, 256, 64, p => ({ value: p.value, label: audioProfileLabel(p, card.bluetooth, tr) })) : []
+const audioCardsByBluetooth = (cards, bluetooth) => Array.isArray(cards)
+  ? takeBounded(cards, 256, 64, c => c && c.bluetooth === bluetooth ? c : undefined) : []
 function friendlyDeviceLabel(text) {
-  var label = sanitizeSceneString(text, "", 160)
-  label = label.replace(/^sof-soundwire\s+/i, "")
-  label = label.replace(/^built-?in audio\s+/i, "")
-  label = label.replace(/\s+Output$/i, "")
-  label = label.replace(/\s+Input$/i, "")
-  label = label.replace(/\bMicrophones\b/g, "Microphone")
-  return label
+  const label = sanitizeSceneString(text, "", 160)
+  return !label || !RE_FRIENDLY.test(label) ? label : label.replace(/^sof-soundwire\s+/i, "")
+    .replace(/^built-?in audio\s+/i, "").replace(/\s+(?:Output|Input)$/i, "").replace(/\bMicrophones\b/g, "Microphone")
 }
-
-// QObject-backed PipeWire nodes can disappear between two QML binding
-// evaluations. Keep graph identity reads in one exception-safe, strictly
-// validated accessor so stale proxies never abort a refresh or become helper
-// arguments after their native object has gone away.
 function nodeName(node) {
-  try {
-    if (!node || typeof node.name !== "string") return ""
-    return sanitizeIdentifier(node.name, 160)
-  } catch (e) {
-    return ""
-  }
+  try { return node && typeof node.name === "string" ? sanitizeIdentifier(node.name, 160) : "" } catch (e) { return "" }
 }
-
-function nodeProps(node) {
-  try {
-    return node && node.ready && node.properties ? node.properties : {}
-  } catch (e) {
-    return {}
-  }
-}
-
+const nodeProps = node => tryOr(() => node && node.ready && node.properties ? node.properties : {}, {})
 function nodeSerial(node) {
-  try {
-    var serial = nodeProps(node)["object.serial"]
-    var text = serial === undefined || serial === null ? "" : String(serial)
-    return /^\d{1,20}$/.test(text) ? text : ""
-  } catch (e) {
-    return ""
-  }
+  try { return digitString(rawProps(node)["object.serial"]) } catch (e) { return "" }
 }
-
 function nodeObjectId(node) {
   try {
     if (!node) return ""
-    var direct = node.id === undefined || node.id === null ? "" : String(node.id)
-    var propertyValue = nodeProps(node)["object.id"]
-    var propertyId = propertyValue === undefined || propertyValue === null
-      ? "" : String(propertyValue)
-    if (direct !== "" && !/^\d{1,20}$/.test(direct)) return ""
-    if (propertyId !== "" && !/^\d{1,20}$/.test(propertyId)) return ""
-    if (direct !== "" && propertyId !== "" && direct !== propertyId) return ""
-    return direct !== "" ? direct : propertyId
-  } catch (e) {
-    return ""
-  }
+    const rawD = node.id == null ? "" : String(node.id)
+    const rawP = rawProps(node)["object.id"]
+    const strP = rawP == null ? "" : String(rawP)
+    const d = digitString(rawD)
+    const p = digitString(strP)
+    return (rawD && !d) || (strP && !p) || (d && p && d !== p) ? "" : (d || p)
+  } catch (e) { return "" }
 }
-
 function uniqueNodeSerial(nodes, node) {
-  var serial = nodeSerial(node)
-  if (serial === "") return ""
-  var values = nodes && typeof nodes.length === "number" ? nodes : []
-  if (values.length > 4096) return ""
-  var matches = 0
-  for (var i = 0; i < values.length && i < 4096; i++) {
-    if (nodeSerial(values[i]) === serial) matches++
-    if (matches > 1) return ""
-  }
+  const serial = nodeSerial(node)
+  if (!serial || !isList(nodes) || nodes.length > 4096) return ""
+  let matches = 0
+  for (let i = 0; i < nodes.length; i++) if (nodeSerial(nodes[i]) === serial && ++matches > 1) return ""
   return matches === 1 ? serial : ""
 }
-
-function deviceRouteOptions(devices, defaultDevice, followLabel, overridePrefix, labelFor) {
-  labelFor = labelFor || nodeLabel
-  var values = Array.isArray(devices) ? devices : []
-  var options = []
-  var defaultSerial = nodeSerial(defaultDevice)
-  var serialCounts = {}
-  for (var i = 0; i < values.length && i < 512; i++) {
-    var countedSerial = nodeSerial(values[i])
-    if (countedSerial === "") continue
-    setMapValue(serialCounts, countedSerial,
-      Number(mapValue(serialCounts, countedSerial, 0)) + 1)
+function deviceRouteOptions(devices, defaultDevice, followKey, followFallback, labelFor, tr) {
+  const followLabel = trText(tr, followKey, followFallback)
+  const alwaysTemplate = trText(tr, "route.alwaysUse", "Always use %1")
+  const formatAlways = name => String(alwaysTemplate).replace(/%1/g, () => String(name))
+  labelFor = labelFor || (n => nodeLabel(n, tr))
+  const values = Array.isArray(devices) ? devices : []
+  if (values.length > 4096) return []
+  const limit = Math.min(values.length, 512)
+  const defSerial = nodeSerial(defaultDevice)
+  const counts = Object.create(null)
+  const serials = new Array(limit)
+  let defIdx = -1
+  for (let i = 0; i < values.length; i++) {
+    const s = nodeSerial(values[i])
+    if (i < limit) serials[i] = s
+    if (!s) continue
+    counts[s] = (counts[s] || 0) + 1
+    if (defIdx === -1 && s === defSerial) defIdx = i
   }
-  var defaultOccurrences = Number(mapValue(serialCounts, defaultSerial, 0))
-  // A hidden default is absent from this picker but still a valid follow
-  // target. An observed duplicate serial is unsafe because the shell helper
-  // cannot know which endpoint the user intended.
-  if (defaultSerial !== "" && defaultOccurrences <= 1)
-    options.push({ value: "default:" + defaultSerial, label: followLabel })
-
-  var seen = []
-  for (i = 0; i < values.length && i < 512; i++) {
-    var defaultCandidate = values[i]
-    if (nodeSerial(defaultCandidate) !== defaultSerial || defaultSerial === ""
-        || defaultOccurrences !== 1) continue
-    seen.push(defaultSerial)
-    options.push({
-      value: "override:" + defaultSerial,
-      label: overridePrefix + labelFor(defaultCandidate)
-    })
-    break
-  }
-  for (i = 0; i < values.length && i < 512 && options.length < 513; i++) {
-    var device = values[i]
-    var serial = nodeSerial(device)
-    if (serial === "" || Number(mapValue(serialCounts, serial, 0)) !== 1
-        || seen.indexOf(serial) !== -1) continue
-    seen.push(serial)
-    options.push({ value: "override:" + serial, label: overridePrefix + labelFor(device) })
-  }
+  const options = []
+  const defCount = defSerial ? (counts[defSerial] || 0) : 0
+  if (defSerial && defCount <= 1) options.push({ value: "default:" + defSerial, label: followLabel })
+  if (defSerial && defCount === 1 && defIdx >= 0)
+    options.push({ value: "override:" + defSerial, label: formatAlways(labelFor(values[defIdx])) })
+  for (let i = 0; i < limit && options.length < 513; i++)
+    if (serials[i] && counts[serials[i]] === 1 && serials[i] !== defSerial)
+      options.push({ value: "override:" + serials[i], label: formatAlways(labelFor(values[i])) })
   return options
 }
-
-function streamOutputOptions(outputs, defaultOutput, labelFor) {
-  return deviceRouteOptions(outputs, defaultOutput,
-    "Follow default output", "Always use ", labelFor)
-}
-
-function recordingInputOptions(inputs, defaultInput, labelFor) {
-  return deviceRouteOptions(inputs, defaultInput,
-    "Follow default input", "Always use ", labelFor)
-}
-
+const streamOutputOptions = (o, d, f, tr) => deviceRouteOptions(o, d, "route.followDefaultOutput", "Follow default output", f, tr)
+const recordingInputOptions = (i, d, f, tr) => deviceRouteOptions(i, d, "route.followDefaultInput", "Follow default input", f, tr)
 function streamCanChangeDestination(options, targetSerial) {
-  if (targetSerial === "") return false
-  var values = options && typeof options.length === "number" ? options : []
-  for (var i = 0; i < values.length && i < 513; i++) {
-    var option = values[i]
-    var raw = option && typeof option === "object" ? option.value : option
-    var parsed = parseStreamOutputOption(raw)
-    if (parsed.sink !== "" && parsed.sink !== targetSerial) return true
+  if (!targetSerial || !isList(options)) return false
+  for (let i = 0; i < options.length && i < 513; i++) {
+    const parsed = parseStreamOutputOption(options[i] && typeof options[i] === "object" ? options[i].value : options[i])
+    if (parsed.sink && parsed.sink !== targetSerial) return true
   }
   return false
 }
-
 function parseStreamOutputOption(value) {
-  var text = String(value || "")
-  var separator = text.indexOf(":")
-  if (separator < 1) return { mode: "", sink: "" }
-  var mode = text.substring(0, separator)
-  var sink = text.substring(separator + 1)
-  if ((mode !== "default" && mode !== "override") || !/^\d{1,20}$/.test(sink))
-    return { mode: "", sink: "" }
-  return { mode: mode, sink: sink }
+  const text = String(value || "")
+  const sep = text.indexOf(":")
+  const mode = sep > 0 ? text.substring(0, sep) : ""
+  const sink = sep > 0 ? text.substring(sep + 1) : ""
+  return (mode === "default" || mode === "override") && isDigits(sink) ? { mode, sink } : { mode: "", sink: "" }
 }
-
-function nodeLabel(node) {
-  try {
-    if (!node) return "Unknown"
-    var p = nodeProps(node)
-    var nickname = friendlyDeviceLabel(node.nickname || node.nick
-      || p["node.nick"] || p["device.profile.description"] || "")
-    // UCM cards can give several ports the same card name as their nickname.
-    // Include the port description to distinguish those nodes in the UI.
-    var cardName = friendlyDeviceLabel(p["alsa.card_name"] || "")
-    var port = friendlyDeviceLabel(p["device.profile.description"] || "")
-    if (nickname && String(p["api.alsa.open.ucm"]) === "true" && nickname === cardName
-        && port && port !== nickname)
-      return nickname + " · " + port
-    if (nickname) return nickname
-    return friendlyDeviceLabel(node.description || p["node.description"]
-      || nodeName(node) || "Unknown")
-  } catch (e) {
-    return "Unknown"
-  }
+function nodeLabel(node, tr) {
+  const unknown = trText(tr, "common.unknown", "Unknown")
+  return tryOr(() => {
+    if (!node) return unknown
+    const p = rawProps(node)
+    const nick = friendlyDeviceLabel(node.nickname || node.nick || p["node.nick"] || p["device.profile.description"] || "")
+    if (!nick) return friendlyDeviceLabel(node.description || p["node.description"] || nodeName(node) || unknown)
+    if (String(p["api.alsa.open.ucm"]) === "true") {
+      const port = friendlyDeviceLabel(p["device.profile.description"] || "")
+      if (nick === friendlyDeviceLabel(p["alsa.card_name"] || "") && port && port !== nick) return nick + " · " + port
+    }
+    return nick
+  }, unknown)
 }
-
-function isHeadphones(node) {
-  try {
-    if (!node) return false
-    var p = nodeProps(node)
-    var blob = String([
-      node.name, node.description, node.nickname,
-      p["device.icon-name"] || "",
-      p["device.product.name"] || "",
-      p["node.description"] || "",
-      p["node.nick"] || ""
-    ].join(" ")).toLowerCase()
-    return blob.indexOf("headphone") !== -1
-      || blob.indexOf("headset") !== -1
-      || blob.indexOf("earbud") !== -1
-      || blob.indexOf("earphone") !== -1
-      || blob.indexOf("airpod") !== -1
-  } catch (e) {
-    return false
-  }
+function nodeTextBlob(node, sinkExtra) {
+  const p = rawProps(node)
+  let blob = (node.name || "") + " " + (node.description || "") + " " + (node.nickname || "") + " " + (p["device.icon-name"] || "")
+  if (sinkExtra) blob += " " + (p["device.product.name"] || "") + " " + (p["node.description"] || "") + " " + (p["node.nick"] || "")
+  return blob.toLowerCase()
 }
+const isHeadphones = node => tryOr(() => !!node && RE_HEADPHONES.test(nodeTextBlob(node, true)), false)
+const sinkGlyph = node => tryOr(() => {
+  if (!node) return "󰓃"
+  const b = nodeTextBlob(node, true)
+  return RE_HEADPHONES.test(b) ? "󰋋" : b.includes("bluetooth") ? "󰂯" : (b.includes("hdmi") || b.includes("display") ? "󰍹" : "󰓃")
+}, "󰓃")
+const sourceGlyph = node => tryOr(() => {
+  if (!node) return "󰍬"
+  const b = nodeTextBlob(node, false)
+  return b.includes("headset") ? "󰋋" : b.includes("bluetooth") ? "󰂯" : (b.includes("webcam") || b.includes("camera") ? "󰄀" : "󰍬")
+}, "󰍬")
 
-function sinkGlyph(node) {
-  try {
-    if (!node) return "󰓃"
-    if (isHeadphones(node)) return "󰋋"
-    var p = nodeProps(node)
-    var blob = String([
-      node.name, node.description, node.nickname,
-      p["device.icon-name"] || "",
-      p["device.product.name"] || ""
-    ].join(" ")).toLowerCase()
-    if (blob.indexOf("bluetooth") !== -1) return "󰂯"
-    if (blob.indexOf("hdmi") !== -1 || blob.indexOf("display") !== -1) return "󰍹"
-    return "󰓃"
-  } catch (e) {
-    return "󰓃"
-  }
+const friendlyStreamLabel = label => {
+  const c = sanitizeSceneString(label, "", 160)
+  return c ? mapValue(KNOWN_STREAMS, c.toLowerCase(), c) : ""
 }
-
-function sourceGlyph(node) {
-  try {
-    if (!node) return "󰍬"
-    var p = nodeProps(node)
-    var blob = String([
-      node.name, node.description, node.nickname,
-      p["device.icon-name"] || ""
-    ].join(" ")).toLowerCase()
-    if (blob.indexOf("headset") !== -1) return "󰋋"
-    if (blob.indexOf("bluetooth") !== -1) return "󰂯"
-    if (blob.indexOf("webcam") !== -1 || blob.indexOf("camera") !== -1) return "󰄀"
-    return "󰍬"
-  } catch (e) {
-    return "󰍬"
-  }
-}
-
-function friendlyStreamLabel(label) {
-  label = sanitizeSceneString(label, "", 160)
-  if (!label) return ""
-
-  var known = {
-    "spotify": "Spotify"
-  }
-  var normalized = label.toLowerCase()
-  return mapValue(known, normalized, label)
-}
-
-function streamLabelKey(label) {
-  return normalizeAppKey(label)
-}
-
-function streamLabelIsGeneric(label) {
-  return streamLabelKey(label) === "audio-src"
-}
-
+const streamLabelKey = normalizeAppKey
+const streamLabelIsGeneric = label => normalizeAppKey(label) === "audio-src"
 function rawStreamLabel(node) {
-  try {
+  return tryOr(() => {
     if (!node) return ""
-    var p = nodeProps(node)
-    return p["application.name"]
-      || node.description
-      || p["media.name"]
-      || p["node.name"]
-      || node.name
-  } catch (e) {
-    return ""
+    const p = rawProps(node)
+    return p["application.name"] || node.description || p["media.name"] || p["node.name"] || node.name
+  }, "")
+}
+const mprisPlayerLabel = player => tryOr(() => player ? friendlyStreamLabel(player.identity || player.desktopEntry || "") : "", "")
+const mprisPlayerIsProxy = player => tryOr(() =>
+  String(player && player.dbusName || "").toLowerCase().includes("playerctld")
+  || String(player && player.desktopEntry || "").toLowerCase() === "playerctld", false)
+const streamRepresentsMprisPlayer = (s, p) => keysMatch(normalizeAppKey(friendlyStreamLabel(s)), normalizeAppKey(p))
+function extractStreamKeys(streams) {
+  const values = isList(streams) ? streams : []
+  const seen = Object.create(null)
+  const list = []
+  let minLen = Infinity
+  for (let i = 0; i < values.length && i < 512; i++) {
+    const key = normalizeAppKey(rawStreamLabel(values[i]))
+    if (!key || key === "audio-src" || seen[key]) continue
+    seen[key] = true
+    list.push(key)
+    if (key.length < minLen) minLen = key.length
   }
+  return { seen, list, minLen, joined: list.length ? "\u0000" + list.join("\u0000") + "\u0000" : "" }
 }
-
-function mprisPlayerLabel(player) {
-  try {
-    if (!player) return ""
-    return friendlyStreamLabel(player.identity || player.desktopEntry || "")
-  } catch (e) {
-    return ""
-  }
+function matchesAnyStreamKey(sk, playerKey) {
+  if (!playerKey || !sk.list.length) return false
+  if (sk.seen[playerKey] || sk.joined.indexOf(playerKey) !== -1) return true
+  return playerKey.length > sk.minLen && sk.list.some(k => k.length < playerKey.length && playerKey.indexOf(k) !== -1)
 }
-
-function mprisPlayerIsProxy(player) {
-  try {
-    var dbusName = String(player && player.dbusName || "").toLowerCase()
-    var desktopEntry = String(player && player.desktopEntry || "").toLowerCase()
-    return dbusName.indexOf("playerctld") !== -1 || desktopEntry === "playerctld"
-  } catch (e) {
-    return false
-  }
-}
-
-function streamRepresentsMprisPlayer(streamLabel, playerLabel) {
-  var streamKey = streamLabelKey(friendlyStreamLabel(streamLabel))
-  var playerKey = streamLabelKey(playerLabel)
-  if (!streamKey || !playerKey) return false
-  return streamKey === playerKey
-    || streamKey.indexOf(playerKey) !== -1
-    || playerKey.indexOf(streamKey) !== -1
-}
-
 function mprisLabelsFor(players, predicate) {
-  // Quickshell service `.values` collections are indexed QML sequences, not
-  // guaranteed JavaScript Arrays.
-  var values = players && typeof players.length === "number" ? players : []
-  var playingCandidates = []
-  var candidates = []
-  var playingProxyCandidates = []
-  var proxyCandidates = []
-
-  for (var i = 0; i < values.length && i < 256; i++) {
+  const values = isList(players) ? players : []
+  const counts = [0, 0, 0, 0]
+  const first = ["", "", "", ""]
+  for (let i = 0; i < values.length && i < 256; i++) {
     try {
-      var player = values[i]
-      if (!player) continue
-      if (!player.isPlaying && !player.canPlay) continue
-
-      var playerLabel = mprisPlayerLabel(player)
-      if (!playerLabel || !predicate(playerLabel)) continue
-
-      if (mprisPlayerIsProxy(player)) {
-        if (player.isPlaying) playingProxyCandidates.push(playerLabel)
-        proxyCandidates.push(playerLabel)
-      } else {
-        if (player.isPlaying) playingCandidates.push(playerLabel)
-        candidates.push(playerLabel)
-      }
+      const pl = values[i]
+      if (!pl || (!pl.isPlaying && !pl.canPlay)) continue
+      const label = mprisPlayerLabel(pl)
+      if (!label || !predicate(label)) continue
+      const proxy = mprisPlayerIsProxy(pl) ? 1 : 0
+      if (pl.isPlaying && ++counts[proxy] === 1) first[proxy] = label
+      if (++counts[2 + proxy] === 1) first[2 + proxy] = label
     } catch (e) { }
   }
-
-  if (playingCandidates.length === 1) return playingCandidates[0]
-  if (playingCandidates.length === 0 && playingProxyCandidates.length === 1) return playingProxyCandidates[0]
-  if (candidates.length === 1) return candidates[0]
-  if (candidates.length === 0 && proxyCandidates.length === 1) return proxyCandidates[0]
-  return ""
+  return counts[0] === 1 ? first[0] : counts[0] === 0 && counts[1] === 1 ? first[1]
+    : counts[2] === 1 ? first[2] : (counts[2] === 0 && counts[3] === 1 ? first[3] : "")
 }
-
 function matchingMprisStreamLabel(label, players) {
   if (streamLabelIsGeneric(label)) return ""
-  return mprisLabelsFor(players, function(playerLabel) {
-    return streamRepresentsMprisPlayer(label, playerLabel)
-  })
+  const sk = normalizeAppKey(friendlyStreamLabel(label))
+  return sk ? mprisLabelsFor(players, pl => keysMatch(sk, normalizeAppKey(pl))) : ""
 }
-
 function unmatchedMprisStreamLabel(label, players, streams) {
   if (!streamLabelIsGeneric(label)) return ""
-
-  return mprisLabelsFor(players, function(playerLabel) {
-    var values = streams && typeof streams.length === "number" ? streams : []
-    for (var i = 0; i < values.length && i < 512; i++) {
-      var stream = values[i]
-      var streamLabel = rawStreamLabel(stream)
-      if (!streamLabelIsGeneric(streamLabel) && streamRepresentsMprisPlayer(streamLabel, playerLabel))
-        return false
-    }
-    return true
-  })
+  const sk = extractStreamKeys(streams)
+  return mprisLabelsFor(players, pl => !matchesAnyStreamKey(sk, normalizeAppKey(pl)))
 }
-
-function streamLabel(node, players, streams) {
-  if (!node) return "Stream"
-  var label = rawStreamLabel(node)
-  return friendlyStreamLabel(matchingMprisStreamLabel(label, players)
-    || unmatchedMprisStreamLabel(label, players, streams)
-    || label) || "Stream"
+function streamLabel(node, players, streams, tr) {
+  const fallback = trText(tr, "common.stream", "Stream")
+  if (!node) return fallback
+  const label = rawStreamLabel(node)
+  const matched = streamLabelIsGeneric(label)
+    ? unmatchedMprisStreamLabel(label, players, streams) : matchingMprisStreamLabel(label, players)
+  return friendlyStreamLabel(matched || label) || fallback
 }
-
-function recordingStreamLabel(node) {
-  return friendlyStreamLabel(rawStreamLabel(node)) || "Recording application"
-}
-
-function uniqueRecordingStreamLabels(streams) {
-  var values = Array.isArray(streams) ? streams : []
-  var labels = []
-  var keys = []
-  for (var i = 0; i < values.length && i < 512 && labels.length < 512; i++) {
-    var label = recordingStreamLabel(values[i])
-    var key = streamLabelKey(label)
-    if (keys.indexOf(key) !== -1) continue
-    keys.push(key)
-    labels.push(label)
-  }
-  return labels
-}
-
+const recordingStreamLabel = (node, tr) => friendlyStreamLabel(rawStreamLabel(node)) || trText(tr, "common.recordingApplication", "Recording application")
+const dedupeLabels = (items, mapItem, seen) => takeBounded(items, 512, 512, x => {
+  const label = mapItem(x)
+  const key = label.length <= 120 ? asciiLower(label) : normalizeAppKey(label)
+  if (!label || seen[key]) return undefined
+  seen[key] = true
+  return label
+})
+const uniqueRecordingStreamLabels = (streams, tr) => Array.isArray(streams) ? dedupeLabels(streams, n => recordingStreamLabel(n, tr), Object.create(null)) : []
 function addedRecordingStreamLabels(previous, current) {
-  var before = Array.isArray(previous) ? previous : []
-  var now = Array.isArray(current) ? current : []
-  var previousKeys = []
-  var additions = []
-  var additionKeys = []
-  var i
-  for (i = 0; i < before.length && i < 512; i++) previousKeys.push(streamLabelKey(before[i]))
-  for (i = 0; i < now.length && i < 512 && additions.length < 512; i++) {
-    var label = sanitizeSceneString(now[i], "", 160)
-    var key = streamLabelKey(label)
-    if (label !== "" && previousKeys.indexOf(key) === -1
-        && additionKeys.indexOf(key) === -1) {
-      additionKeys.push(key)
-      additions.push(label)
-    }
-  }
-  return additions
+  const seen = Object.create(null)
+  if (Array.isArray(previous)) for (let i = 0; i < previous.length && i < 512; i++) seen[normalizeAppKey(previous[i])] = true
+  return Array.isArray(current) ? dedupeLabels(current, x => sanitizeSceneString(x, "", 160), seen) : []
 }
-
 function normalizeStreamIconName(name) {
-  var value = sanitizeSceneString(name, "", 128).replace(/\.desktop$/i, "")
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value)) return ""
-  var aliases = {
-    "chromium-browser": "chromium",
-    "spotify-client": "spotify",
-    "discord": "discord"
-  }
-  return mapValue(aliases, value.toLowerCase(), value)
+  const v = sanitizeSceneString(name, "", 128).replace(RE_DESKTOP, "")
+  return /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(v) ? mapValue(ICON_ALIASES, v.toLowerCase(), v) : ""
 }
-
+function resolvedStreamLabel(node, players, streams) {
+  const raw = rawStreamLabel(node)
+  return streamLabelIsGeneric(raw) ? streamLabel(node, players, streams) : raw
+}
 function streamIconName(node, players, streams) {
-  var p = nodeProps(node)
-  var direct = p["application.icon_name"] || p["application.icon-name"] || ""
+  const p = rawProps(node)
+  const direct = p["application.icon_name"] || p["application.icon-name"] || ""
   if (direct) return normalizeStreamIconName(direct)
-
-  var values = players && typeof players.length === "number" ? players : []
-  for (var i = 0; i < values.length && i < 256; i++) {
-    try {
-      var player = values[i]
-      if (!player || !streamRepresentsPlayer(node, player, values, streams)) continue
-      if (player.desktopEntry)
-        return normalizeStreamIconName(String(player.desktopEntry).replace(/\.desktop$/i, ""))
-    } catch (e) { }
+  const values = isList(players) ? players : []
+  if (node && values.length > 0) {
+    const sk = normalizeAppKey(friendlyStreamLabel(resolvedStreamLabel(node, values, streams)))
+    for (let i = 0; sk && i < values.length && i < 256; i++) {
+      try {
+        const pl = values[i]
+        if (pl && pl.desktopEntry && keysMatch(sk, normalizeAppKey(mprisPlayerLabel(pl))))
+          return normalizeStreamIconName(String(pl.desktopEntry))
+      } catch (e) { }
+    }
   }
-
-  var applicationId = String(p["application.id"] || "")
-  if (applicationId) return normalizeStreamIconName(applicationId.replace(/\.desktop$/i, ""))
-
-  var binary = String(p["application.process.binary"] || "")
-  if (binary) return normalizeStreamIconName(binary.split("/").pop())
-
-  var labelIcons = {
-    "spotify": "spotify",
-    "chromium": "chromium"
-  }
-  var label = streamLabelKey(rawStreamLabel(node))
-  if (hasOwn(labelIcons, label)) return labelIcons[label]
-  return ""
+  const appId = String(p["application.id"] || "")
+  if (appId) return normalizeStreamIconName(appId.replace(RE_DESKTOP, ""))
+  const bin = String(p["application.process.binary"] || "")
+  return bin ? normalizeStreamIconName(bin.split("/").pop()) : mapValue(LABEL_ICONS, normalizeAppKey(rawStreamLabel(node)), "")
 }
-
-// Scoped hosts may hide the media service. Prefer playing players, then paused
-// players with a matching stream, then controllable players. Within each tier,
-// prefer real players over proxies and keep list order. The host's pinned source
-// and playback-start history are unavailable, so this is a fallback heuristic.
 function pickActiveMprisPlayer(players, streams) {
-  var values = players && typeof players.length === "number" ? players : []
-  var nodes = streams && typeof streams.length === "number" ? streams : []
-  var matched = null, matchedProxy = null
-  var playing = null, playingProxy = null
-  var paused = null, pausedProxy = null
-  var controllable = null, controllableProxy = null
-  for (var i = 0; i < values.length && i < 256; i++) {
-    var player = values[i]
-    if (!player) continue
-    var proxy = mprisPlayerIsProxy(player)
-    var label = mprisPlayerLabel(player)
-    var hasStream = false
-    if (label) {
-      for (var s = 0; s < nodes.length && s < 512; s++) {
-        var streamLabel = rawStreamLabel(nodes[s])
-        if (streamLabel && !streamLabelIsGeneric(streamLabel)
-            && streamRepresentsMprisPlayer(streamLabel, label)) {
-          hasStream = true
-          break
-        }
-      }
-    }
-    var isPlaying = false
-    var canControl = false
-    try { isPlaying = player.isPlaying === true } catch (e) { }
-    try { canControl = player.canControl === true } catch (e) { }
-    if (isPlaying) {
-      if (hasStream) {
-        if (!proxy && !matched) matched = player
-        else if (proxy && !matchedProxy) matchedProxy = player
-      } else {
-        if (!proxy && !playing) playing = player
-        else if (proxy && !playingProxy) playingProxy = player
-      }
-    } else if (hasStream) {
-      if (!proxy && !paused) paused = player
-      else if (proxy && !pausedProxy) pausedProxy = player
-    } else if (canControl) {
-      if (!proxy && !controllable) controllable = player
-      else if (proxy && !controllableProxy) controllableProxy = player
+  const values = isList(players) ? players : []
+  if (!values.length) return null
+  const sk = extractStreamKeys(streams)
+  let best = null
+  let bestTier = 8
+  for (let i = 0; i < values.length && i < 256; i++) {
+    const pl = values[i]
+    if (!pl) continue
+    const proxy = mprisPlayerIsProxy(pl) ? 1 : 0
+    const label = mprisPlayerLabel(pl)
+    const hasStream = label !== "" && matchesAnyStreamKey(sk, normalizeAppKey(label))
+    let playing = false
+    let control = false
+    try { playing = pl.isPlaying === true } catch (e) { }
+    try { control = pl.canControl === true } catch (e) { }
+    const tier = playing ? (hasStream ? proxy : 2 + proxy) : (hasStream ? 4 + proxy : (control ? 6 + proxy : 8))
+    if (tier === 0) return pl
+    if (tier < bestTier) {
+      bestTier = tier
+      best = pl
     }
   }
-  return matched || matchedProxy || playing || playingProxy
-    || paused || pausedProxy || controllable || controllableProxy || null
+  return best
 }
-
 function streamRepresentsPlayer(node, player, players, streams) {
-  if (!node || !player) return false
-  var playerLabel = mprisPlayerLabel(player)
-  if (!playerLabel) return false
-
-  var label = rawStreamLabel(node)
-  if (!streamLabelIsGeneric(label)) return streamRepresentsMprisPlayer(label, playerLabel)
-  return streamRepresentsMprisPlayer(streamLabel(node, players, streams), playerLabel)
+  const pl = node && player ? mprisPlayerLabel(player) : ""
+  return !!pl && streamRepresentsMprisPlayer(resolvedStreamLabel(node, players, streams), pl)
 }
 
 if (typeof module !== "undefined") {
   module.exports = {
-    isPlaybackStream: isPlaybackStream,
-    isRecordingStream: isRecordingStream,
-    isAudioSource: isAudioSource,
-    isInternalAudioNode: isInternalAudioNode,
-    isMonitorSource: isMonitorSource,
-    inputPeakSupported: inputPeakSupported,
-    capturesSinkMonitor: capturesSinkMonitor,
-    microphoneRecordingStreams: microphoneRecordingStreams,
-    classifyAudioNodes: classifyAudioNodes,
-    listSnapshot: listSnapshot,
-    hasOwn: hasOwn,
-    mapValue: mapValue,
-    normalizedBluetoothAddress: normalizedBluetoothAddress,
-    parseAudioPreferences: parseAudioPreferences,
-    preferredAudioNodeName: preferredAudioNodeName,
-    parseAudioOpenRequest: parseAudioOpenRequest,
-    sanitizeIdentifier: sanitizeIdentifier,
-    normalizeAppKey: normalizeAppKey,
-    sceneSummary: sceneSummary,
-    parseAudioRules: parseAudioRules,
-    outputGroupForSink: outputGroupForSink,
-    outputGroupFallbackMember: outputGroupFallbackMember,
-    isOutputGroupSink: isOutputGroupSink,
-    isManagedOutputGroupSink: isManagedOutputGroupSink,
-    isOutputGroupMemberSink: isOutputGroupMemberSink,
-    findAppRule: findAppRule,
-    availableRuleApplicationLabels: availableRuleApplicationLabels,
-    deviceSortComparator: deviceSortComparator,
-    emptyAudioDiagnostics: emptyAudioDiagnostics,
-    normalizeAudioDiagnostics: normalizeAudioDiagnostics,
-    balanceValue: balanceValue,
-    audioMeterLevel: audioMeterLevel,
-    outputVolumeName: outputVolumeName,
-    outputDefaultNode: outputDefaultNode,
-    usableInputNode: usableInputNode,
-    outputVolumeNode: outputVolumeNode,
-    audioProfileLabel: audioProfileLabel,
-    audioProfileOptions: audioProfileOptions,
-    audioCardsByBluetooth: audioCardsByBluetooth,
-    friendlyDeviceLabel: friendlyDeviceLabel,
-    nodeName: nodeName,
-    nodeProps: nodeProps,
-    nodeSerial: nodeSerial,
-    nodeObjectId: nodeObjectId,
-    uniqueNodeSerial: uniqueNodeSerial,
-    streamOutputOptions: streamOutputOptions,
-    recordingInputOptions: recordingInputOptions,
-    streamCanChangeDestination: streamCanChangeDestination,
-    parseStreamOutputOption: parseStreamOutputOption,
-    nodeLabel: nodeLabel,
-    isHeadphones: isHeadphones,
-    sinkGlyph: sinkGlyph,
-    sourceGlyph: sourceGlyph,
-    friendlyStreamLabel: friendlyStreamLabel,
-    streamLabelKey: streamLabelKey,
-    streamLabelIsGeneric: streamLabelIsGeneric,
-    rawStreamLabel: rawStreamLabel,
-    mprisPlayerLabel: mprisPlayerLabel,
-    mprisPlayerIsProxy: mprisPlayerIsProxy,
-    streamRepresentsMprisPlayer: streamRepresentsMprisPlayer,
-    mprisLabelsFor: mprisLabelsFor,
-    matchingMprisStreamLabel: matchingMprisStreamLabel,
-    unmatchedMprisStreamLabel: unmatchedMprisStreamLabel,
-    streamLabel: streamLabel,
-    recordingStreamLabel: recordingStreamLabel,
-    uniqueRecordingStreamLabels: uniqueRecordingStreamLabels,
-    addedRecordingStreamLabels: addedRecordingStreamLabels,
-    streamIconName: streamIconName,
-    pickActiveMprisPlayer: pickActiveMprisPlayer,
-    streamRepresentsPlayer: streamRepresentsPlayer,
+    isPlaybackStream, isRecordingStream, isAudioSource, isInternalAudioNode, isMonitorSource,
+    inputPeakSupported, capturesSinkMonitor, microphoneRecordingStreams, classifyAudioNodes,
+    listSnapshot, hasOwn, mapValue, normalizedBluetoothAddress, parseAudioPreferences,
+    preferredAudioNodeName, parseAudioOpenRequest, sanitizeIdentifier, normalizeAppKey,
+    sceneSummary, parseAudioRules, outputGroupForSink, outputGroupFallbackMember,
+    isOutputGroupSink, isManagedOutputGroupSink, isOutputGroupMemberSink, findAppRule,
+    availableRuleApplicationLabels, deviceSortComparator, emptyAudioDiagnostics,
+    normalizeAudioDiagnostics, balanceValue, audioMeterLevel, outputVolumeName,
+    outputDefaultNode, usableInputNode, outputVolumeNode, audioProfileLabel,
+    audioProfileOptions, audioCardsByBluetooth, friendlyDeviceLabel, nodeName, nodeProps,
+    nodeSerial, nodeObjectId, uniqueNodeSerial, streamOutputOptions, recordingInputOptions,
+    streamCanChangeDestination, parseStreamOutputOption, nodeLabel, isHeadphones, sinkGlyph,
+    sourceGlyph, friendlyStreamLabel, streamLabelKey, streamLabelIsGeneric, rawStreamLabel,
+    mprisPlayerLabel, mprisPlayerIsProxy, streamRepresentsMprisPlayer, mprisLabelsFor,
+    matchingMprisStreamLabel, unmatchedMprisStreamLabel, streamLabel, recordingStreamLabel,
+    uniqueRecordingStreamLabels, addedRecordingStreamLabels, streamIconName,
+    pickActiveMprisPlayer, streamRepresentsPlayer, isMutableAudioNode, readyAudioNodes,
+    readNodeVolume, readNodeMuted, nodeStereoBalance, scrollToItem,
+    parsePlatformAudio, platformHidesNode, virtualInputState
   }
 }

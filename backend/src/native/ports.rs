@@ -1,9 +1,8 @@
 //! Port selection and rollback on the existing PipeWire connection.
-use super::{Completion, Graph, Handle, Identity, Message, Proxies, catalog, validate_identity};
-use crate::protocol::{Failure, Result};
+use super::{Graph, Handle, Identity, Proxies, audio, catalog, validate_identity};
+use crate::protocol::{OptExt, ResExt, Result, fail, unknown};
 use pipewire::spa;
-use std::{io::Cursor, time::Duration};
-use tokio::sync::oneshot;
+use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Port {
@@ -16,16 +15,16 @@ impl Port {
     }
 }
 impl From<&catalog::Port> for Port {
-    fn from(port: &catalog::Port) -> Self {
+    fn from(p: &catalog::Port) -> Self {
         Self {
-            index: port.index,
-            name: port.name.clone(),
+            index: p.index,
+            name: p.name.clone(),
         }
     }
 }
 
 #[derive(Clone)]
-pub(super) struct Change {
+struct Change {
     identity: Identity,
     pub(super) device_id: u32,
     device_serial: String,
@@ -36,150 +35,108 @@ pub(super) struct Change {
     after: Port,
 }
 
-pub(super) struct Command {
-    pub change: Change,
-    pub completion: Completion,
-}
-
 fn endpoint<'a>(graph: &'a Graph, identity: &Identity) -> Result<catalog::Endpoint<'a>> {
     let node = validate_identity(graph, identity)?;
-    let endpoint = catalog::endpoint(graph, node)
-        .ok_or_else(|| Failure::new("unavailable", "Audio ports are unavailable or ambiguous"))?;
-    if !endpoint.device.catalog_ready || endpoint.device.param_request.is_some() {
-        return Err(Failure::new("busy", "Audio ports are updating"));
+    let ep = catalog::endpoint(graph, node)
+        .or_fail("unavailable", "Audio ports are unavailable or ambiguous")?;
+    if !ep.device.catalog_ready || ep.device.param_request.is_some() {
+        return fail("busy", "Audio ports are updating");
     }
-    if !endpoint.device.route_writable {
-        return Err(Failure::new(
-            "unsupported",
-            "This device does not allow port changes",
-        ));
+    if !ep.device.route_writable {
+        return fail("unsupported", "This device does not allow port changes");
     }
-    Ok(endpoint)
+    Ok(ep)
 }
 
 impl Change {
     fn new(graph: &Graph, identity: Identity, port: &str) -> Result<Self> {
-        if port.is_empty() || crate::storage::identifier(&serde_json::json!(port), 160) != port {
-            return Err(Failure::new("invalid_params", "Invalid audio port"));
+        if !crate::storage::is_valid_id(port, 160) {
+            return fail("invalid_params", "Invalid audio port");
         }
-        let endpoint = endpoint(graph, &identity)?;
-        let before = endpoint
+        let ep = endpoint(graph, &identity)?;
+        let before = ep
             .active
-            .ok_or_else(|| Failure::new("unsupported", "The current audio port is unknown"))?;
-        let after = endpoint
+            .or_fail("unsupported", "The current audio port is unknown")?;
+        let after = ep
             .choices
             .iter()
             .find(|p| p.name == port)
-            .ok_or_else(|| Failure::new("unavailable", "That audio port is no longer available"))?;
-        let device_serial = endpoint
+            .or_fail("unavailable", "That audio port is no longer available")?;
+        let device_serial = ep
             .device
-            .properties
-            .get("object.serial")
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| Failure::new("unsupported", "Audio device identity is unavailable"))?;
+            .serial()
+            .or_fail("unsupported", "Audio device identity is unavailable")?;
         Ok(Self {
             identity,
-            device_id: endpoint.device.id,
-            device_serial: device_serial.clone(),
-            profile_device: endpoint.profile_device,
-            profile: endpoint.device.catalog.profile(),
-            observed: endpoint.device.route_revision,
+            device_id: ep.device.id,
+            device_serial: device_serial.to_owned(),
+            profile_device: ep.profile_device,
+            profile: ep.device.catalog.profile(),
+            observed: ep.device.route_revision,
             before: before.into(),
             after: (*after).into(),
         })
     }
 
     fn inspect<'a>(&self, graph: &'a Graph) -> Result<catalog::Endpoint<'a>> {
-        let endpoint = endpoint(graph, &self.identity)?;
-        if endpoint.device.id != self.device_id
-            || endpoint.device.properties.get("object.serial") != Some(&self.device_serial)
-            || endpoint.profile_device != self.profile_device
-            || endpoint.device.catalog.profile() != self.profile
+        let ep = endpoint(graph, &self.identity)?;
+        if ep.device.id != self.device_id
+            || ep.device.serial() != Some(self.device_serial.as_str())
+            || ep.profile_device != self.profile_device
+            || ep.device.catalog.profile() != self.profile
         {
-            return Err(Failure::new(
+            return fail(
                 "stale_node",
                 "Audio device or profile changed during port selection",
-            ));
+            );
         }
-        Ok(endpoint)
+        Ok(ep)
     }
 
-    pub(super) fn apply(&self, graph: &Graph, proxies: &Proxies) -> Result<()> {
-        let endpoint = self.inspect(graph)?;
-        if endpoint.device.route_revision != self.observed
-            || !endpoint.active.is_some_and(|p| self.before.matches(p))
+    fn apply(&self, graph: &Graph, proxies: &Proxies) -> Result<()> {
+        let ep = self.inspect(graph)?;
+        if ep.device.route_revision != self.observed
+            || !ep.active.is_some_and(|p| self.before.matches(p))
         {
-            return Err(Failure::new(
+            return fail(
                 "conflict",
                 "Audio port changed before the operation started",
-            ));
+            );
         }
-        if !endpoint.choices.iter().any(|p| self.after.matches(p)) {
-            return Err(Failure::new(
-                "unavailable",
-                "That audio port is no longer available",
-            ));
+        if !ep.choices.iter().any(|p| self.after.matches(p)) {
+            return fail("unavailable", "That audio port is no longer available");
         }
-        let device = proxies
-            .devices
-            .get(&self.device_id)
-            .ok_or_else(|| Failure::new("stale_node", "Audio device disappeared"))?;
-        let data = self.pod()?;
-        let pod = spa::pod::Pod::from_bytes(&data)
-            .ok_or_else(|| Failure::new("encoding_error", "Invalid audio port parameters"))?;
-        device
-            .device
-            .set_param(spa::param::ParamType::Route, 0, pod);
-        Ok(())
-    }
-
-    fn pod(&self) -> Result<Vec<u8>> {
-        use spa::pod::{Object, Property, Value};
-        // Like PipeWire-Pulse's set_card_port, omit Props so the device/session
-        // manager can restore the destination port's own volume and mute state.
-        let value = Value::Object(Object {
-            type_: spa::sys::SPA_TYPE_OBJECT_ParamRoute,
-            id: spa::sys::SPA_PARAM_Route,
-            properties: vec![
-                Property::new(
-                    spa::sys::SPA_PARAM_ROUTE_index,
-                    Value::Int(self.after.index),
-                ),
-                Property::new(
-                    spa::sys::SPA_PARAM_ROUTE_device,
-                    Value::Int(self.profile_device),
-                ),
-                Property::new(spa::sys::SPA_PARAM_ROUTE_save, Value::Bool(true)),
-            ],
-        });
-        spa::pod::serialize::PodSerializer::serialize(Cursor::new(Vec::new()), &value)
-            .map(|(output, _)| output.into_inner())
-            .map_err(|_| Failure::new("encoding_error", "Could not encode audio port parameters"))
+        // Omit Props so the session manager restores the destination port's own volume/mute.
+        audio::set_device_param(
+            proxies,
+            self.device_id,
+            "stale_node",
+            spa::param::ParamType::Route,
+            spa::sys::SPA_TYPE_OBJECT_ParamRoute,
+            audio::route_properties(self.after.index, self.profile_device, None),
+            "audio port parameters",
+        )
     }
 
     fn confirmed(&self, graph: &Graph) -> Result<bool> {
-        let endpoint = self.inspect(graph)?;
-        Ok(endpoint.device.route_revision != self.observed
-            && endpoint.active.is_some_and(|p| self.after.matches(p)))
+        let ep = self.inspect(graph)?;
+        Ok(ep.device.route_revision != self.observed
+            && ep.active.is_some_and(|p| self.after.matches(p)))
     }
 
     fn rollback(&self, graph: &Graph) -> Result<Self> {
-        let endpoint = self.inspect(graph)?;
-        let current = endpoint.active.map(Port::from);
+        let ep = self.inspect(graph)?;
+        let current = ep.active.map(Port::from);
         if current.as_ref() != Some(&self.before) && current.as_ref() != Some(&self.after) {
-            return Err(Failure::unknown(
-                "Another client changed the audio port; rollback was skipped",
-            ));
+            return unknown("Another client changed the audio port; rollback was skipped");
         }
-        if !endpoint.choices.iter().any(|p| self.before.matches(p)) {
-            return Err(Failure::unknown(
-                "The previous audio port is no longer available",
-            ));
+        if !ep.choices.iter().any(|p| self.before.matches(p)) {
+            return unknown("The previous audio port is no longer available");
         }
         Ok(Self {
             before: current.unwrap(),
             after: self.before.clone(),
-            observed: endpoint.device.route_revision,
+            observed: ep.device.route_revision,
             ..self.clone()
         })
     }
@@ -196,93 +153,45 @@ impl Handle {
             if error.outcome != "unknown" {
                 return Err(error);
             }
-            let mut state = self.subscribe();
-            let rollback = tokio::time::timeout(Duration::from_secs(3), async {
-                loop {
-                    let graph = state.borrow_and_update().clone();
-                    match change.rollback(&graph) {
-                        Ok(rollback) => return Ok(rollback),
-                        Err(err) if err.code == "busy" => {
-                            state.changed().await.map_err(|_| {
-                                Failure::unknown("PipeWire disconnected during port rollback")
-                            })?;
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
-            })
-            .await
-            .map_err(|_| {
-                Failure::unknown(
-                    "Audio port could not be confirmed; its previous port cannot be safely restored",
+            const UNSAFE_ROLLBACK: &str =
+                "Audio port could not be confirmed; its previous port cannot be safely restored";
+            let rollback = self
+                .wait_graph(
+                    Duration::from_secs(3),
+                    UNSAFE_ROLLBACK,
+                    "PipeWire disconnected during port rollback",
+                    |graph| match change.rollback(graph) {
+                        Ok(rb) => Ok(Some(rb)),
+                        Err(e) if e.code == "busy" => Ok(None),
+                        Err(e) => Err(e),
+                    },
                 )
-            })?
-            .map_err(|_| {
-                Failure::unknown(
-                    "Audio port could not be confirmed; its previous port cannot be safely restored",
-                )
-            })?;
+                .await
+                .map_unknown(UNSAFE_ROLLBACK)?;
             self.port_change(rollback)
                 .await
-                .map_err(|_| Failure::unknown("Audio port could not be confirmed or restored"))?;
-            return Err(Failure::new(
+                .map_unknown("Audio port could not be confirmed or restored")?;
+            return fail(
                 "not_applied",
                 "Audio port change was not confirmed; its previous port was restored",
-            ));
+            );
         }
         Ok(())
     }
 
     async fn port_change(&self, change: Change) -> Result<()> {
-        let permit = self
-            .inner
-            .permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Failure::new("busy", "Native command queue is full"))?;
-        let sender = self
-            .inner
-            .sender
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .ok_or_else(|| Failure::new("disconnected", "PipeWire is unavailable"))?;
-        let (reply, receive) = oneshot::channel();
-        let mut state = self.subscribe();
-        sender
-            .send(Message::Port(Command {
-                change: change.clone(),
-                completion: Completion {
-                    reply,
-                    _permit: permit,
-                },
-            }))
-            .map_err(|_| Failure::new("disconnected", "PipeWire is unavailable"))?;
-        drop(sender);
-        tokio::time::timeout(Duration::from_secs(3), async {
-            receive
-                .await
-                .map_err(|_| Failure::unknown("PipeWire disconnected during port selection"))??;
-            loop {
-                let graph = state.borrow_and_update().clone();
-                match change.confirmed(&graph) {
-                    Ok(true) => return Ok(()),
-                    Ok(false) => (),
-                    Err(error) if error.code == "busy" => (),
-                    Err(_) => {
-                        return Err(Failure::unknown(
-                            "Audio device or port changed during selection",
-                        ));
-                    }
-                }
-                state
-                    .changed()
-                    .await
-                    .map_err(|_| Failure::unknown("PipeWire disconnected during port selection"))?;
-            }
-        })
+        let expected = change.clone();
+        self.send_and_wait(
+            move |graph, proxies| change.apply(graph, proxies),
+            "PipeWire disconnected during port selection",
+            "Audio port change was not confirmed",
+            move |graph| match expected.confirmed(graph) {
+                Ok(done) => Ok(done),
+                Err(e) if e.code == "busy" => Ok(false),
+                Err(_) => unknown("Audio device or port changed during selection"),
+            },
+        )
         .await
-        .map_err(|_| Failure::unknown("Audio port change was not confirmed"))?
     }
 }
 

@@ -4,20 +4,18 @@ Advanced Audio Control replaces Omarchy's audio panel with persistent applicatio
 
 Use the bar quick mixer for volume, device switching, and per-application routing. Open the advanced window for card profiles, Bluetooth modes, hardware PCM formats, WirePlumber policies, microphone tests, and live diagnostics.
 
-## What it adds
+## Built-in audio panel vs. Advanced Audio Control
 
-| Built-in audio panel | Advanced Audio Control |
-| --- | --- |
-| Output, microphone, and application volume; device switching | Persistent output and microphone routing for each application, plus optional compact pickers |
-| Controls for the active device | Saved scenes that restore defaults, volumes, microphone mute states, balance, ports, and profiles |
-| One active output at a time | Output groups combining two to eight outputs, each with its own volume slider |
-| Basic device list | Card profiles, Bluetooth codecs, ALSA PCM formats, WirePlumber policies, speaker tests, and diagnostics |
+Advanced Audio Control replaces Omarchy's built-in audio panel with a full upgrade. Instead of relying on background shell scripts that repeatedly check device state, it runs a single lightweight Rust service wired straight into PipeWire. Changes happen immediately, keep running even if you close the popup, roll back cleanly if a device switch fails, and tell you whether an action succeeded.
 
-Common setups:
-
-- Route music to speakers and calls to headphones by setting each application to **Always use** its device.
-- Save a **Desk** scene for USB speakers and a desk microphone, and a **Headphones** scene for private listening; switch between them from the quick mixer or advanced window.
-- Pair with [Advanced Bluetooth Audio](https://github.com/luoshuu/omarchy-bluetooth-audio) and set **Audio on connect** to **Manual** or **Output** so a headset reconnects without hijacking your microphone.
+| Area | Built-in audio panel | Advanced Audio Control |
+| --- | --- | --- |
+| How it runs | Shell scripts that poll for changes and spawn helper commands | One event-driven Rust service connected directly to PipeWire, with native virtual microphone control and automatic rollback on failed switches |
+| Quick mixer | Volume (0–100%), mute, master toggle, device lists, and per-app playback sliders | Adds 150% volume boost, per-app recording sliders, persistent **Follow default** / **Always use** routing, scene chips, optional compact pickers, opt-in scroll-wheel sliders, and platform device-hiding rules |
+| Microphone privacy | Input level meter while the panel is open | Live bar recording indicator, hover list of apps using the microphone, middle-click mic mute, clipping peak hold, capture-start notifications, and a 5-second in-memory record-and-playback test |
+| Routing & scenes | One active output and input at a time | Saved scenes restoring defaults, volumes, mic mutes, balance, ports, and profiles; offline and live per-app rules; device aliases, favorites, and hidden devices; and 2–8 sink output groups with per-member sliders |
+| Hardware, Bluetooth & diagnostics | Basic default device switching | Port switching, card profiles, per-device Bluetooth codecs and auto-headset switching, stereo balance, per-device ALSA PCM sample rate and format, WirePlumber policies, speaker channel tests, live diagnostics, redacted support reports, and guarded recovery |
+| Languages & layout | Follows Omarchy's shell translations for basic mixer controls | Live multi-language UI following Omarchy's language setting with no restart across 12 major languages (English, Simplified Chinese, Hindi, Spanish, French, Arabic with full right-to-left layout, Portuguese, Russian, German, Japanese, Korean, and Italian) with automatic regional and English fallback |
 
 ## Screenshots
 
@@ -104,11 +102,11 @@ Configuration files live under `~/.config/omarchy` (or `$XDG_CONFIG_HOME/omarchy
 
 ## Architecture
 
-The UI runs in Quickshell/QML, and a Rust service coordinates state with PipeWire and WirePlumber. Keeping control logic in the service lets in-progress operations finish if the panel closes or reloads, and every change reports an explicit outcome (confirmed, rejected, or uncertain). PipeWire carries and mixes all audio directly.
+The UI runs in Quickshell/QML, and an event-driven Rust service coordinates state directly with PipeWire and WirePlumber. Keeping control logic in the service lets in-progress changes finish if the panel closes or reloads, rolls back failed profile or port switches cleanly, and reports whether each action succeeded. PipeWire carries and mixes all audio directly.
 
 ## Contributing
 
-Edit `qml/`, `backend/src/`, and `scripts/`; treat `runtime/` as generated output. Render external device and application labels with `Text.PlainText` so untrusted names stay literal. Building and testing require Rust/Cargo **1.85+**, `libclang`, `pkg-config`, PipeWire and `libpulse` headers, Node.js, Python 3, `jq`, and Qt/Quickshell.
+Edit `qml/`, `qml/i18n/`, `backend/src/`, and `scripts/`; treat `runtime/` as generated output. Render external device and application labels with `Text.PlainText` so untrusted names stay literal. Building and testing require Rust/Cargo **1.85+**, `libclang`, `pkg-config`, PipeWire and `libpulse` headers, Node.js, Python 3, `jq`, and Qt/Quickshell.
 
 ```bash
 ./test/all
@@ -117,7 +115,7 @@ python3 packaging/build-release.py --check /tmp/omarchy-audio-release
 omarchy-plugin-validate /tmp/omarchy-audio-release
 ```
 
-Assemble each release candidate in a fresh directory outside the checkout, then update the committed binary, `backend-release.json`, `manifest.json`, and `runtime/` bundle when runtime sources change. CI also runs isolated PipeWire, lifecycle, and upgrade tests under `test/integration/`.
+`./test/all` runs Rust formatting, Clippy, unit and property tests, QML/model/localization/platform-hint checks, helper script property tests, and packaging checks. CI also runs `qmllint` and isolated PipeWire, lifecycle, and upgrade tests under `test/integration/`. Assemble each release candidate in a fresh directory outside the checkout, then update the committed binary, `backend-release.json`, `manifest.json`, and `runtime/` bundle when runtime sources change.
 
 To test the backend outside the shell, run `scripts/audio-rust-backend install` (and `uninstall`) to manage an optional systemd user unit. When changing `audio-preferences.json` or the `default.compat` endpoint, coordinate with [Advanced Bluetooth Audio](https://github.com/luoshuu/omarchy-bluetooth-audio), which shares that contract.
 

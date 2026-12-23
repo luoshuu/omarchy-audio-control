@@ -3,12 +3,16 @@ use super::{Busy, Service};
 use crate::files::FileLock;
 use crate::microphone::{self, Control};
 use crate::native::Identity;
-use crate::protocol::{Failure, Request, Result};
+use crate::protocol::{Request, ResExt, Result, fail};
 use crate::storage;
-use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering};
 use tokio::sync::watch;
+
+crate::params!(
+    Start { owner: String, record: bool, identity: Option<Identity> },
+    Stop { owner: String, discard: bool },
+);
 
 #[derive(Default)]
 pub(super) struct Session {
@@ -19,7 +23,6 @@ pub(super) struct Session {
     pending_owner: Option<String>,
     pending_connection: Option<u64>,
 }
-
 impl Session {
     fn clip_state(&self) -> &'static str {
         if self.clip.is_empty() {
@@ -28,61 +31,44 @@ impl Session {
             "ready"
         }
     }
-
     fn clear_clip(&mut self) {
         self.clip.fill(0);
         self.clip = Vec::new();
+    }
+    fn signal(&self, discard: bool) {
+        if let Some(cancel) = &self.cancel {
+            cancel.send_modify(|c| {
+                if discard {
+                    *c = Control::Discard;
+                } else if *c == Control::Continue {
+                    *c = Control::Stop;
+                }
+            });
+        }
     }
 }
 
 impl Service {
     fn publish_microphone(&self, owner: &str, phase: &str, error: &str) {
-        self.update_state(|state| {
-            state["microphone"] = json!({"owner": owner, "state": phase, "error": error});
+        self.update_state(|s| {
+            s["microphone"] = json!({"owner": owner, "state": phase, "error": error});
         });
     }
 
-    pub(super) async fn stop_microphone(&self, owner: Option<&str>, discard: bool) {
-        let mut session = self.microphone.lock().await;
-        if let Some(pending) = session.pending_owner.as_deref() {
-            let matches_pending = owner.is_none_or(|o| o == pending);
-            let matches_saved = owner.is_none_or(|o| o == session.owner);
-            if matches_saved && discard {
-                session.clear_clip();
-                if owner.is_none() {
-                    session.connection = None;
-                }
-            }
-            if matches_pending {
-                if let Some(cancel) = &session.cancel {
-                    cancel.send_modify(|control| {
-                        if discard {
-                            *control = Control::Discard;
-                        } else if *control == Control::Continue {
-                            *control = Control::Stop;
-                        }
-                    });
-                }
-            }
-            return;
-        }
-        if owner.is_some_and(|owner| session.owner != owner) {
-            return;
-        }
+    fn finish_stop(
+        &self,
+        mut session: tokio::sync::MutexGuard<'_, Session>,
+        discard: bool,
+        signal_cancel: bool,
+    ) {
         if discard {
             session.clear_clip();
             session.connection = None;
         }
-        if let Some(cancel) = &session.cancel {
-            // Closing/discarding a session is final even if an older stop
-            // request is handled later, before the recording task exits.
-            cancel.send_modify(|control| {
-                if discard {
-                    *control = Control::Discard;
-                } else if *control == Control::Continue {
-                    *control = Control::Stop;
-                }
-            });
+        if session.cancel.is_some() {
+            if signal_cancel {
+                session.signal(discard);
+            }
         } else if discard {
             let owner = session.owner.clone();
             drop(session);
@@ -90,43 +76,53 @@ impl Service {
         }
     }
 
-    pub(super) async fn stop_microphone_for_connection(&self, connection: u64) {
+    pub(super) async fn stop_microphone(&self, owner: Option<&str>, discard: bool) {
         let mut session = self.microphone.lock().await;
-        if session.pending_connection == Some(connection) {
-            if let Some(cancel) = &session.cancel {
-                cancel.send_modify(|control| *control = Control::Discard);
+        if let Some(pending) = session.pending_owner.as_deref() {
+            let match_pending = owner.is_none_or(|o| o == pending);
+            if owner.is_none_or(|o| o == session.owner) && discard {
+                session.clear_clip();
+                if owner.is_none() {
+                    session.connection = None;
+                }
             }
+            if match_pending {
+                session.signal(discard);
+            }
+            return;
+        }
+        if owner.is_some_and(|o| session.owner != o) {
+            return;
+        }
+        self.finish_stop(session, discard, true);
+    }
+
+    pub(super) async fn stop_microphone_for_connection(&self, connection: u64) {
+        let session = self.microphone.lock().await;
+        if session.pending_connection == Some(connection) {
+            session.signal(true);
         }
         if session.connection != Some(connection) {
             return;
         }
-        session.clear_clip();
-        session.connection = None;
-        if let Some(cancel) = &session.cancel {
-            if session.pending_owner.is_none() {
-                cancel.send_modify(|control| *control = Control::Discard);
-            }
-        } else {
-            let owner = session.owner.clone();
-            drop(session);
-            self.publish_microphone(&owner, "idle", "");
-        }
+        let signal = session.pending_owner.is_none();
+        self.finish_stop(session, true, signal);
     }
 
     pub(super) async fn stop_microphone_if_idle(&self) {
-        let mut session = self.microphone.lock().await;
-        if *self.users.borrow() != 0 {
-            return;
+        let session = self.microphone.lock().await;
+        if *self.users.borrow() == 0 {
+            self.finish_stop(session, true, true);
         }
-        session.clear_clip();
-        session.connection = None;
-        if let Some(cancel) = &session.cancel {
-            cancel.send_modify(|control| *control = Control::Discard);
-        } else {
-            let owner = session.owner.clone();
-            drop(session);
-            self.publish_microphone(&owner, "idle", "");
-        }
+    }
+
+    fn abort_pending(&self, session: &mut Session) -> (String, &'static str) {
+        (
+            session.cancel,
+            session.pending_owner,
+            session.pending_connection,
+        ) = (None, None, None);
+        (session.owner.clone(), session.clip_state())
     }
 
     pub(super) async fn start_microphone(
@@ -134,108 +130,70 @@ impl Service {
         request: &Request,
         connection: Option<u64>,
     ) -> Result<Value> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Start {
-            owner: String,
-            record: bool,
-            identity: Option<Identity>,
+        let params: Start = request.params()?;
+        if !storage::is_valid_id(&params.owner, 128) {
+            return fail("invalid_params", "Invalid microphone owner");
         }
-        let params = request.params::<Start>()?;
-        if storage::require_identifier(&params.owner, 128).is_err() {
-            return Err(Failure::new("invalid_params", "Invalid microphone owner"));
+        if self.draining.load(Ordering::SeqCst) {
+            return fail("disconnected", "Audio service is stopping");
         }
-        if self.draining.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(Failure::new("disconnected", "Audio service is stopping"));
-        }
-        let native = self
-            .native
-            .clone()
-            .ok_or_else(|| Failure::new("disconnected", "Native audio is unavailable"))?;
-        let transaction = self
+        let native = self.native()?.clone();
+        let tx = self
             .mutation
             .clone()
             .try_lock_owned()
-            .map_err(|_| Failure::new("busy", "Another audio operation is active"))?;
+            .map_fail("busy", "Another audio operation is active")?;
+        let check_clip = |session: &Session| {
+            if params.record || (session.owner == params.owner && !session.clip.is_empty()) {
+                Ok(())
+            } else {
+                fail("no_clip", "Record a microphone test first")
+            }
+        };
         let receiver = {
             let mut session = self.microphone.lock().await;
             if session.cancel.is_some() || session.pending_owner.is_some() {
-                return Err(Failure::new("busy", "A microphone test is active"));
+                return fail("busy", "A microphone test is active");
             }
-            if !params.record && (session.owner != params.owner || session.clip.is_empty()) {
-                return Err(Failure::new("no_clip", "Record a microphone test first"));
-            }
-            let (cancel, receiver) = watch::channel(Control::Continue);
+            check_clip(&session)?;
+            let (cancel, rx) = watch::channel(Control::Continue);
             session.cancel = Some(cancel);
             session.pending_owner = Some(params.owner.clone());
             session.pending_connection = connection;
-            receiver
+            rx
         };
-        self.set_busy_for(true, "microphone");
+        self.set_operation("microphone");
         self.publish_microphone(&params.owner, "starting", "");
-        let prepared = FileLock::mutation().await.and_then(|lock| {
-            if self.draining.load(std::sync::atomic::Ordering::SeqCst) {
-                Err(Failure::new("disconnected", "Audio service is stopping"))
-            } else if *receiver.borrow() == Control::Continue {
-                Ok(lock)
-            } else {
-                Err(Failure::new(
-                    "cancelled",
-                    "Microphone test was cancelled before starting",
-                ))
+        let prepared = async {
+            let lock = FileLock::mutation().await?;
+            if self.draining.load(Ordering::SeqCst) {
+                return fail("disconnected", "Audio service is stopping");
             }
-        });
-        let lock = match prepared {
-            Ok(lock) => lock,
-            Err(error) => {
-                let (owner, clip_state) = {
-                    let mut session = self.microphone.lock().await;
-                    session.cancel = None;
-                    session.pending_owner = None;
-                    session.pending_connection = None;
-                    (session.owner.clone(), session.clip_state())
-                };
-                self.set_busy(false);
-                self.publish_microphone(&owner, clip_state, "");
-                return Err(error);
-            }
-        };
-        let clip = {
             let mut session = self.microphone.lock().await;
-            session.pending_owner = None;
-            session.pending_connection = None;
             if *receiver.borrow() != Control::Continue {
-                session.cancel = None;
-                let (owner, clip_state) = (session.owner.clone(), session.clip_state());
-                drop(session);
-                drop(lock);
-                self.set_busy(false);
-                self.publish_microphone(&owner, clip_state, "");
-                return Err(Failure::new(
-                    "cancelled",
-                    "Microphone test was cancelled before starting",
-                ));
+                return fail("cancelled", "Microphone test was cancelled before starting");
             }
+            check_clip(&session)?;
+            (session.pending_owner, session.pending_connection) = (None, None);
             let clip = if params.record {
                 session.clear_clip();
                 Vec::new()
-            } else if session.owner == params.owner {
-                session.clip.clone()
             } else {
-                Vec::new()
+                session.clip.clone()
             };
-            if !params.record && clip.is_empty() {
-                session.cancel = None;
-                let (owner, clip_state) = (session.owner.clone(), session.clip_state());
-                drop(session);
-                drop(lock);
-                self.set_busy(false);
-                self.publish_microphone(&owner, clip_state, "");
-                return Err(Failure::new("no_clip", "Record a microphone test first"));
-            }
             session.owner = params.owner.clone();
             session.connection = connection;
-            clip
+            Ok((lock, clip))
+        }
+        .await;
+        let (lock, clip) = match prepared {
+            Ok(v) => v,
+            Err(err) => {
+                let (owner, state) = self.abort_pending(&mut *self.microphone.lock().await);
+                self.set_operation("");
+                self.publish_microphone(&owner, state, "");
+                return Err(err);
+            }
         };
         let phase = if params.record {
             "recording"
@@ -245,9 +203,7 @@ impl Service {
         self.publish_microphone(&params.owner, phase, "");
         let service = self.clone();
         tokio::spawn(async move {
-            let _transaction = transaction;
-            let _lock = lock;
-            let _busy = Busy(&service);
+            let (_tx, _lock, _busy) = (tx, lock, Busy(&service));
             let result =
                 microphone::run(params.record, &native, params.identity, clip, receiver).await;
             let mut session = service.microphone.lock().await;
@@ -270,33 +226,21 @@ impl Service {
                 session.clip = clip;
             }
             let clip_state = session.clip_state();
-            drop(_lock);
-            drop(_busy);
-            drop(_transaction);
-            // Publish terminal state after releasing mutation locks so callers
-            // observing `ready`/`idle` can immediately start another operation,
-            // while still holding `session` so a new microphone test cannot
-            // publish ahead of this terminal state.
+            drop((_lock, _busy, _tx));
             service.publish_microphone(&params.owner, clip_state, &error);
             drop(session);
         });
-        Ok(json!({"started":true}))
+        Ok(json!({"started": true}))
     }
 
     pub(super) async fn stop_microphone_request(&self, request: &Request) -> Result<Value> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Stop {
-            owner: String,
-            discard: bool,
-        }
-        let params = request.params::<Stop>()?;
-        if storage::require_identifier(&params.owner, 128).is_err() {
-            return Err(Failure::new("invalid_params", "Invalid microphone owner"));
+        let params: Stop = request.params()?;
+        if !storage::is_valid_id(&params.owner, 128) {
+            return fail("invalid_params", "Invalid microphone owner");
         }
         self.stop_microphone(Some(&params.owner), params.discard)
             .await;
-        Ok(json!({"stopping":true}))
+        Ok(json!({"stopping": true}))
     }
 }
 

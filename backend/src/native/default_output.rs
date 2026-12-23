@@ -3,10 +3,7 @@ use super::{Graph, MetadataValue, publish};
 use crate::{outputs, routing};
 use pipewire as pw;
 use serde_json::Value;
-use std::cell::RefCell;
-use std::rc::Rc;
-use std::sync::Arc;
-use std::time::Duration;
+use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 use tokio::sync::watch;
 
 const KEY: &str = "default.audio.sink";
@@ -37,6 +34,7 @@ fn update(graph: &mut Graph, id: u32, type_: &str, value: &str) -> bool {
             type_: type_.into(),
         },
     );
+    graph.bump(super::REV_METADATA);
     true
 }
 
@@ -51,17 +49,15 @@ pub(super) fn watch<'a>(
     let timer = event_loop.add_timer(move |_| {
         probe.borrow_mut().take();
         let id = {
-            let graph = graph.borrow();
-            if !outputs::default_output_needs_refresh(&graph) {
-                return;
-            }
-            graph.metadata_ids.get("default").copied()
+            let g = graph.borrow();
+            outputs::default_output_needs_refresh(&g)
+                .then(|| g.metadata_ids.get("default").copied())
+                .flatten()
         };
         let (Some(registry), Some(id)) = (registry.upgrade(), id) else {
             return;
         };
-        // A new metadata proxy receives a replay of the current values.
-        // Leave the main listener in place for routes and transactions.
+        // A new metadata proxy replays current values while keeping the main listener intact.
         let object = pw::registry::GlobalObject::<&pw::spa::utils::dict::DictRef> {
             id,
             permissions: pw::permissions::PermissionFlags::empty(),
@@ -72,17 +68,14 @@ pub(super) fn watch<'a>(
         let Ok(metadata) = registry.bind::<pw::metadata::Metadata, _>(&object) else {
             return;
         };
-        let graph = graph.clone();
-        let tx = tx.clone();
+        let (g, t) = (graph.clone(), tx.clone());
         let listener = metadata
             .add_listener_local()
             .property(move |subject, key, type_, value| {
                 if subject == 0 && key == Some(routing::Direction::Playback.default_key()) {
-                    if let Some(value) = value {
-                        let updated =
-                            update(&mut graph.borrow_mut(), id, type_.unwrap_or(""), value);
-                        if updated {
-                            publish(&graph, &tx);
+                    if let Some(v) = value {
+                        if update(&mut g.borrow_mut(), id, type_.unwrap_or(""), v) {
+                            publish(&g, &t);
                         }
                     }
                 }

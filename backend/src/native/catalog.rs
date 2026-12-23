@@ -1,12 +1,12 @@
 //! Device profiles and endpoint ports derived from SPA parameters.
 use super::{Device, Graph, Identity, Node};
-use crate::storage::{identifier, label};
-use pipewire::spa::{
-    self,
-    pod::{Object, Value, ValueArray},
-};
+use crate::protocol::only;
+use crate::storage::{FastMap, FastSet, clean_label, is_valid_id};
+use pipewire::spa;
 use serde_json::{Value as Json, json};
-use std::collections::{BTreeMap, BTreeSet};
+use spa::pod::{Object, Value, ValueArray};
+use spa::sys;
+use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Catalog {
@@ -40,9 +40,7 @@ pub(super) struct Port {
 }
 
 fn field(object: &Object, key: u32) -> Option<&Value> {
-    let mut matches = object.properties.iter().filter(|p| p.key == key);
-    let value = &matches.next()?.value;
-    matches.next().is_none().then_some(value)
+    only(object.properties.iter().filter(|p| p.key == key)).map(|p| &p.value)
 }
 fn integer(object: &Object, key: u32) -> Option<i32> {
     match field(object, key)? {
@@ -50,201 +48,173 @@ fn integer(object: &Object, key: u32) -> Option<i32> {
         _ => None,
     }
 }
-fn text(object: &Object, key: u32) -> String {
+fn text(object: &Object, key: u32) -> &str {
     match field(object, key) {
-        Some(Value::String(v)) => v.clone(),
-        _ => String::new(),
-    }
-}
-fn name(object: &Object, key: u32) -> String {
-    identifier(&json!(text(object, key)), 160)
-}
-fn description(object: &Object, key: u32, fallback: &str) -> String {
-    let value = label(&json!(text(object, key)), 160);
-    if value.is_empty() {
-        fallback.into()
-    } else {
-        value
+        Some(Value::String(v)) => v.as_str(),
+        _ => "",
     }
 }
 fn indexes(object: &Object, key: u32) -> Vec<i32> {
     match field(object, key) {
-        Some(Value::ValueArray(ValueArray::Int(values)))
-            if values.len() <= 256 && values.iter().all(|v| *v >= 0) =>
+        Some(Value::ValueArray(ValueArray::Int(v)))
+            if v.len() <= 256 && v.iter().all(|i| *i >= 0) =>
         {
-            values.clone()
+            v.clone()
         }
         _ => vec![],
     }
 }
-fn available(object: &Object, key: u32) -> bool {
-    !matches!(field(object,key), Some(Value::Id(v)) if v.0 == spa::sys::SPA_PARAM_AVAILABILITY_no)
-}
-pub(super) fn object(pod: &spa::pod::Pod) -> Option<Object> {
-    if pod.as_bytes().len() > 65536 {
+fn common_meta(
+    o: &Object,
+    k_idx: u32,
+    k_name: u32,
+    k_desc: u32,
+    k_prio: u32,
+    k_avail: u32,
+) -> Option<(i32, String, String, i32, bool)> {
+    let idx = integer(o, k_idx)?;
+    let name = text(o, k_name);
+    if !is_valid_id(name, 160) {
         return None;
     }
-    match spa::pod::deserialize::PodDeserializer::deserialize_any_from(pod.as_bytes())
-        .ok()?
-        .1
-    {
-        Value::Object(object) => Some(object),
-        _ => None,
-    }
+    let desc = clean_label(text(o, k_desc), 160);
+    let label = if desc.is_empty() { name.into() } else { desc };
+    let prio = integer(o, k_prio)
+        .filter(|p| *p <= 1_000_000_000)
+        .unwrap_or(0);
+    let avail =
+        !matches!(field(o, k_avail), Some(Value::Id(v)) if v.0 == sys::SPA_PARAM_AVAILABILITY_no);
+    Some((idx, name.into(), label, prio, avail))
 }
 
 impl Catalog {
     pub(super) fn profile(&self) -> Option<i32> {
         self.active_profile.values().next().copied()
     }
-
     pub fn clear(&mut self, param: u32) {
-        match param {
-            spa::sys::SPA_PARAM_EnumProfile => self.profiles.clear(),
-            spa::sys::SPA_PARAM_Profile => self.active_profile.clear(),
-            spa::sys::SPA_PARAM_EnumRoute => self.ports.clear(),
-            spa::sys::SPA_PARAM_Route => self.active_routes.clear(),
-            _ => (),
-        }
+        self.update(param, None);
     }
-    pub fn differs(&self, other: &Self, param: u32) -> bool {
+    /// Drain one parameter batch. Clone the shared catalog only for changed values.
+    pub fn update(&mut self, param: u32, current: Option<&mut Arc<Self>>) -> bool {
+        macro_rules! drain {
+            ($field:ident) => {{
+                let next = std::mem::take(&mut self.$field);
+                let Some(catalog) = current else { return false };
+                if catalog.$field == next {
+                    return false;
+                }
+                Arc::make_mut(catalog).$field = next;
+                true
+            }};
+        }
         match param {
-            spa::sys::SPA_PARAM_EnumProfile => self.profiles != other.profiles,
-            spa::sys::SPA_PARAM_Profile => self.active_profile != other.active_profile,
-            spa::sys::SPA_PARAM_EnumRoute => self.ports != other.ports,
-            spa::sys::SPA_PARAM_Route => self.active_routes != other.active_routes,
+            sys::SPA_PARAM_EnumProfile => drain!(profiles),
+            sys::SPA_PARAM_Profile => drain!(active_profile),
+            sys::SPA_PARAM_EnumRoute => drain!(ports),
+            sys::SPA_PARAM_Route => drain!(active_routes),
             _ => false,
         }
     }
-    pub fn take(&mut self, other: &mut Self, param: u32) {
-        match param {
-            spa::sys::SPA_PARAM_EnumProfile => self.profiles = std::mem::take(&mut other.profiles),
-            spa::sys::SPA_PARAM_Profile => {
-                self.active_profile = std::mem::take(&mut other.active_profile)
-            }
-            spa::sys::SPA_PARAM_EnumRoute => self.ports = std::mem::take(&mut other.ports),
-            spa::sys::SPA_PARAM_Route => {
-                self.active_routes = std::mem::take(&mut other.active_routes)
-            }
-            _ => (),
-        }
-    }
+
     pub fn read(&mut self, param: u32, index: u32, object: &Object) {
-        // The event index is an opaque cursor, not an ordinal. BlueZ profiles
-        // use sparse indexes above 131000 even when there are only six choices.
-        // Bound stored entries instead of rejecting large cursor values.
-        let full = match param {
-            spa::sys::SPA_PARAM_EnumProfile => {
-                self.profiles.len() >= 256 && !self.profiles.contains_key(&index)
-            }
-            spa::sys::SPA_PARAM_Profile => {
-                self.active_profile.len() >= 2 && !self.active_profile.contains_key(&index)
-            }
-            spa::sys::SPA_PARAM_EnumRoute => {
-                self.ports.len() >= 256 && !self.ports.contains_key(&index)
-            }
-            spa::sys::SPA_PARAM_Route => {
-                self.active_routes.len() >= 256 && !self.active_routes.contains_key(&index)
-            }
-            _ => return,
-        };
-        if full {
+        if object.id != param {
             return;
         }
-        let expected = match param {
-            spa::sys::SPA_PARAM_Profile | spa::sys::SPA_PARAM_EnumProfile => {
-                spa::sys::SPA_TYPE_OBJECT_ParamProfile
-            }
-            spa::sys::SPA_PARAM_Route | spa::sys::SPA_PARAM_EnumRoute => {
-                spa::sys::SPA_TYPE_OBJECT_ParamRoute
-            }
-            _ => return,
-        };
-        if object.type_ != expected || object.id != param {
-            return;
-        }
+        let profile = object.type_ == sys::SPA_TYPE_OBJECT_ParamProfile;
+        let route = object.type_ == sys::SPA_TYPE_OBJECT_ParamRoute;
         match param {
-            spa::sys::SPA_PARAM_Profile => {
-                if let Some(value) = integer(object, spa::sys::SPA_PARAM_PROFILE_index) {
-                    self.active_profile.insert(index, value);
-                }
+            sys::SPA_PARAM_Profile if profile => insert(&mut self.active_profile, index, 2, || {
+                integer(object, sys::SPA_PARAM_PROFILE_index)
+            }),
+            sys::SPA_PARAM_Route if route => insert(&mut self.active_routes, index, 256, || {
+                integer(object, sys::SPA_PARAM_ROUTE_index)
+                    .zip(integer(object, sys::SPA_PARAM_ROUTE_device))
+            }),
+            sys::SPA_PARAM_EnumProfile if profile => {
+                insert(&mut self.profiles, index, 256, || read_profile(object))
             }
-            spa::sys::SPA_PARAM_Route => {
-                if let Some(pair) = integer(object, spa::sys::SPA_PARAM_ROUTE_index)
-                    .zip(integer(object, spa::sys::SPA_PARAM_ROUTE_device))
-                {
-                    self.active_routes.insert(index, pair);
-                }
-            }
-            spa::sys::SPA_PARAM_EnumProfile => {
-                let Some(id) = integer(object, spa::sys::SPA_PARAM_PROFILE_index) else {
-                    return;
-                };
-                let name = name(object, spa::sys::SPA_PARAM_PROFILE_name);
-                if name.is_empty() {
-                    return;
-                }
-                let mut profile = Profile {
-                    index: id,
-                    label: description(object, spa::sys::SPA_PARAM_PROFILE_description, &name),
-                    name,
-                    priority: integer(object, spa::sys::SPA_PARAM_PROFILE_priority)
-                        .filter(|p| *p <= 1_000_000_000)
-                        .unwrap_or(0),
-                    available: available(object, spa::sys::SPA_PARAM_PROFILE_available),
-                    sinks: 0,
-                    sources: 0,
-                };
-                if let Some(Value::Struct(classes)) =
-                    field(object, spa::sys::SPA_PARAM_PROFILE_classes)
-                {
-                    for class in classes.iter().take(64) {
-                        if let Value::Struct(values) = class {
-                            if let [Value::String(name), Value::Int(count), ..] = values.as_slice()
-                            {
-                                let count = if (0..=64).contains(count) { *count } else { 0 };
-                                match name.as_str() {
-                                    "Audio/Sink" => profile.sinks = count,
-                                    "Audio/Source" => profile.sources = count,
-                                    _ => (),
-                                }
-                            }
-                        }
-                    }
-                }
-                self.profiles.insert(index, profile);
-            }
-            spa::sys::SPA_PARAM_EnumRoute => {
-                let Some(id) = integer(object, spa::sys::SPA_PARAM_ROUTE_index) else {
-                    return;
-                };
-                let name = name(object, spa::sys::SPA_PARAM_ROUTE_name);
-                let Some(Value::Id(direction)) = field(object, spa::sys::SPA_PARAM_ROUTE_direction)
-                else {
-                    return;
-                };
-                if name.is_empty() || direction.0 > 1 {
-                    return;
-                }
-                self.ports.insert(
-                    index,
-                    Port {
-                        index: id,
-                        label: description(object, spa::sys::SPA_PARAM_ROUTE_description, &name),
-                        name,
-                        direction: direction.0,
-                        priority: integer(object, spa::sys::SPA_PARAM_ROUTE_priority)
-                            .filter(|p| *p <= 1_000_000_000)
-                            .unwrap_or(0),
-                        available: available(object, spa::sys::SPA_PARAM_ROUTE_available),
-                        profiles: indexes(object, spa::sys::SPA_PARAM_ROUTE_profiles),
-                        devices: indexes(object, spa::sys::SPA_PARAM_ROUTE_devices),
-                    },
-                );
+            sys::SPA_PARAM_EnumRoute if route => {
+                insert(&mut self.ports, index, 256, || read_port(object))
             }
             _ => (),
         }
     }
+}
+
+pub(super) fn insert<T>(
+    table: &mut BTreeMap<u32, T>,
+    index: u32,
+    limit: usize,
+    read: impl FnOnce() -> Option<T>,
+) {
+    if table.len() < limit || table.contains_key(&index) {
+        if let Some(value) = read() {
+            table.insert(index, value);
+        }
+    }
+}
+
+fn read_profile(o: &Object) -> Option<Profile> {
+    let (index, name, label, priority, available) = common_meta(
+        o,
+        sys::SPA_PARAM_PROFILE_index,
+        sys::SPA_PARAM_PROFILE_name,
+        sys::SPA_PARAM_PROFILE_description,
+        sys::SPA_PARAM_PROFILE_priority,
+        sys::SPA_PARAM_PROFILE_available,
+    )?;
+    let (mut sinks, mut sources) = (0, 0);
+    if let Some(Value::Struct(classes)) = field(o, sys::SPA_PARAM_PROFILE_classes) {
+        for class in classes.iter().take(64) {
+            let Value::Struct(values) = class else {
+                continue;
+            };
+            if let [Value::String(kind), Value::Int(count), ..] = values.as_slice() {
+                let count = if (0..=64).contains(count) { *count } else { 0 };
+                match kind.as_str() {
+                    "Audio/Sink" => sinks = count,
+                    "Audio/Source" => sources = count,
+                    _ => (),
+                }
+            }
+        }
+    }
+    Some(Profile {
+        index,
+        name,
+        label,
+        priority,
+        available,
+        sinks,
+        sources,
+    })
+}
+
+fn read_port(o: &Object) -> Option<Port> {
+    let (index, name, label, priority, available) = common_meta(
+        o,
+        sys::SPA_PARAM_ROUTE_index,
+        sys::SPA_PARAM_ROUTE_name,
+        sys::SPA_PARAM_ROUTE_description,
+        sys::SPA_PARAM_ROUTE_priority,
+        sys::SPA_PARAM_ROUTE_available,
+    )?;
+    let Value::Id(dir) = field(o, sys::SPA_PARAM_ROUTE_direction)? else {
+        return None;
+    };
+    if dir.0 > 1 {
+        return None;
+    }
+    Some(Port {
+        index,
+        name,
+        label,
+        priority,
+        available,
+        direction: dir.0,
+        profiles: indexes(o, sys::SPA_PARAM_ROUTE_profiles),
+        devices: indexes(o, sys::SPA_PARAM_ROUTE_devices),
+    })
 }
 
 pub fn ready(graph: &Graph) -> bool {
@@ -252,32 +222,22 @@ pub fn ready(graph: &Graph) -> bool {
 }
 
 pub(crate) fn bluetooth_input_loopback(node: &Node) -> bool {
-    matches!(
-        crate::routing::class(node),
-        "Audio/Source" | "Audio/Source/Virtual"
-    ) && node
-        .properties
-        .get("bluez5.loopback")
-        .is_some_and(|value| matches!(value.as_str(), "true" | "1"))
+    matches!(node.class(), "Audio/Source" | "Audio/Source/Virtual") && node.is_bluez_loopback()
 }
 
 fn bluetooth_loopback_card<'a>(graph: &'a Graph, node: &Node) -> Option<Card<'a>> {
-    let device = node
-        .properties
-        .get("device.id")
-        .and_then(|id| id.parse::<u32>().ok())
-        .and_then(|id| graph.devices.get(&id))
-        .filter(|device| device.catalog_ready)?;
-    card(graph, device).filter(|card| card.bluetooth)
+    let device = graph
+        .devices
+        .get(&node.prop_u32("device.id")?)
+        .filter(|d| d.catalog_ready)?;
+    card(graph, device).filter(|c| c.bluetooth)
 }
 
 pub(crate) fn input_available(graph: &Graph, node: &Node) -> bool {
-    // WirePlumber can keep the source registered while A2DP is active so that
-    // applications can trigger a switch to a capture-capable profile.
     !bluetooth_input_loopback(node)
         || bluetooth_loopback_card(graph, node)
-            .and_then(|card| card.active)
-            .is_some_and(|profile| profile.sources > 0)
+            .and_then(|c| c.active)
+            .is_some_and(|p| p.sources > 0)
 }
 
 pub(crate) fn input_route_available(graph: &Graph, node: &Node) -> bool {
@@ -297,57 +257,42 @@ pub(crate) fn input_route_available(graph: &Graph, node: &Node) -> bool {
                 "sm-settings",
                 "bluetooth.autoswitch-to-headset-profile",
             )
-            .is_some_and(|setting| setting.value.trim() == "true")
-            && card.choices.iter().any(|profile| profile.sources > 0))
+            .is_some_and(|s| s.value.trim() == "true")
+            && card.choices.iter().any(|p| p.sources > 0))
 }
 
 fn input_loopbacks_matching(graph: &Graph, available: fn(&Graph, &Node) -> bool) -> Json {
-    let confirmed: BTreeMap<_, _> = graph
-        .nodes
-        .values()
-        .filter(|node| {
-            !node.serial.is_empty() && bluetooth_input_loopback(node) && available(graph, node)
-        })
-        .map(|node| (node.id, &node.serial))
-        .collect();
-    json!(confirmed)
+    json!(
+        graph
+            .nodes
+            .values()
+            .filter(|n| !n.serial.is_empty() && bluetooth_input_loopback(n) && available(graph, n))
+            .map(|n| (n.id, &n.serial))
+            .collect::<BTreeMap<_, _>>()
+    )
 }
-
 pub(crate) fn input_loopbacks(graph: &Graph) -> Json {
     input_loopbacks_matching(graph, input_available)
 }
-
 pub(crate) fn recording_route_loopbacks(graph: &Graph) -> Json {
     input_loopbacks_matching(graph, input_route_available)
 }
 
 // No ports, or an unknown availability, stays selectable as in PipeWire Pulse.
 pub fn output_available(graph: &Graph, node: &Node) -> bool {
-    let Some(device) = node
-        .properties
-        .get("device.id")
-        .and_then(|id| id.parse::<u32>().ok())
-        .and_then(|id| graph.devices.get(&id))
-    else {
+    let (Some(device), Some(pd)) = (
+        node.prop_u32("device.id")
+            .and_then(|id| graph.devices.get(&id))
+            .filter(|d| d.catalog_ready),
+        node.prop_i32("card.profile.device"),
+    ) else {
         return true;
     };
-    let Some(profile_device) = node
-        .properties
-        .get("card.profile.device")
-        .and_then(|id| id.parse::<i32>().ok())
-    else {
-        return true;
-    };
-    if !device.catalog_ready {
-        return true;
-    }
     let mut ports = device
         .catalog
         .ports
         .values()
-        .filter(|p| {
-            p.direction == spa::sys::SPA_DIRECTION_OUTPUT && p.devices.contains(&profile_device)
-        })
+        .filter(|p| p.direction == sys::SPA_DIRECTION_OUTPUT && p.devices.contains(&pd))
         .peekable();
     ports.peek().is_none() || ports.any(|p| p.available)
 }
@@ -360,39 +305,35 @@ pub(super) struct Endpoint<'a> {
     pub choices: Vec<&'a Port>,
 }
 
-pub(super) fn endpoint<'a>(graph: &'a Graph, node: &Node) -> Option<Endpoint<'a>> {
-    let device = graph
-        .devices
-        .get(&node.properties.get("device.id")?.parse::<u32>().ok()?)?;
+fn endpoint_with<'a>(
+    graph: &'a Graph,
+    node: &Node,
+    device: &'a Device,
+    unique_name: bool,
+    known_card: Option<&Card<'a>>,
+) -> Option<Endpoint<'a>> {
     let catalog = &device.catalog;
     if catalog.active_profile.len() > 1 {
         return None;
     }
-    let direction = match node.properties.get("media.class").map(String::as_str) {
-        Some("Audio/Sink") => "output",
-        Some("Audio/Source")
-            if input_available(graph, node)
-                && !node.name.ends_with(".monitor")
-                && node
-                    .properties
-                    .get("device.class")
-                    .is_none_or(|v| !v.eq_ignore_ascii_case("monitor")) =>
-        {
-            "input"
+    let direction = match node.class() {
+        "Audio/Sink" => "output",
+        "Audio/Source" if !node.is_monitor_endpoint() => {
+            let ok = if !bluetooth_input_loopback(node) {
+                true
+            } else if let Some(c) = known_card {
+                device.catalog_ready && c.bluetooth && c.active.is_some_and(|p| p.sources > 0)
+            } else {
+                input_available(graph, node)
+            };
+            if ok { "input" } else { return None }
         }
         _ => return None,
     };
-    if identifier(&json!(node.name), 160).is_empty()
-        || graph.nodes.values().filter(|n| n.name == node.name).count() != 1
-    {
+    if !is_valid_id(&node.name, 160) || !unique_name {
         return None;
     }
-    let profile_device = node
-        .properties
-        .get("card.profile.device")?
-        .parse::<i32>()
-        .ok()
-        .filter(|v| *v >= 0)?;
+    let profile_device = node.prop_i32("card.profile.device").filter(|v| *v >= 0)?;
     let mut active_routes = catalog
         .active_routes
         .values()
@@ -401,26 +342,25 @@ pub(super) fn endpoint<'a>(graph: &'a Graph, node: &Node) -> Option<Endpoint<'a>
     if active_routes.next().is_some() {
         return None;
     }
+    let expected_dir = if direction == "output" {
+        sys::SPA_DIRECTION_OUTPUT
+    } else {
+        sys::SPA_DIRECTION_INPUT
+    };
     let mut choices: Vec<_> = catalog
         .ports
         .values()
         .filter(|p| {
-            p.direction
-                == if direction == "output" {
-                    spa::sys::SPA_DIRECTION_OUTPUT
-                } else {
-                    spa::sys::SPA_DIRECTION_INPUT
-                }
+            p.direction == expected_dir
                 && p.devices.contains(&profile_device)
                 && (p.available || Some(p.index) == active_route)
         })
         .collect();
     choices.sort_by_key(|p| std::cmp::Reverse(p.priority));
-    let mut seen = BTreeSet::new();
-    let mut route_ids = BTreeSet::new();
+    let (mut seen, mut route_ids) = (FastSet::default(), FastSet::default());
     if choices
         .iter()
-        .any(|p| !seen.insert(&p.name) || !route_ids.insert(p.index))
+        .any(|p| !seen.insert(p.name.as_str()) || !route_ids.insert(p.index))
     {
         return None;
     }
@@ -437,22 +377,21 @@ pub(super) fn endpoint<'a>(graph: &'a Graph, node: &Node) -> Option<Endpoint<'a>
     })
 }
 
+pub(super) fn endpoint<'a>(graph: &'a Graph, node: &Node) -> Option<Endpoint<'a>> {
+    let device = graph.devices.get(&node.prop_u32("device.id")?)?;
+    let unique = graph.nodes.values().filter(|n| n.name == node.name).count() == 1;
+    endpoint_with(graph, node, device, unique, None)
+}
+
 pub fn port_identity(graph: &Graph, direction: &str, name: &str) -> Option<Identity> {
     if !graph.ready || !graph.connected {
         return None;
     }
     graph.nodes.values().find_map(|node| {
-        if node.name != name
-            || node.serial.is_empty()
-            || endpoint(graph, node)?.direction != direction
-        {
-            return None;
-        }
-        Some(Identity {
-            generation: graph.generation.clone(),
-            id: node.id,
-            serial: node.serial.clone(),
-        })
+        (node.name == name
+            && !node.serial.is_empty()
+            && endpoint(graph, node)?.direction == direction)
+            .then(|| node.identity(graph))
     })
 }
 
@@ -462,59 +401,54 @@ pub(super) struct Card<'a> {
     pub choices: Vec<&'a Profile>,
 }
 
-pub(super) fn card<'a>(graph: &Graph, device: &'a Device) -> Option<Card<'a>> {
-    let name = device.properties.get("device.name")?;
-    if identifier(&json!(name), 160).is_empty()
-        || graph
-            .devices
-            .values()
-            .filter(|d| d.properties.get("device.name") == Some(name))
-            .count()
-            != 1
-    {
+fn card_with(device: &Device, unique_name: bool) -> Option<Card<'_>> {
+    let name = device.prop("device.name")?;
+    if !is_valid_id(name, 160) || !unique_name {
         return None;
     }
     let catalog = &device.catalog;
-    let mut ids = BTreeSet::new();
-    let mut names = BTreeSet::new();
-    if catalog.active_profile.len() > 1
-        || catalog
-            .profiles
-            .values()
-            .any(|p| !ids.insert(p.index) || !names.insert(&p.name))
+    if catalog.active_profile.len() > 1 {
+        return None;
+    }
+    let (mut ids, mut names) = (FastSet::default(), FastSet::default());
+    if catalog
+        .profiles
+        .values()
+        .any(|p| !ids.insert(p.index) || !names.insert(p.name.as_str()))
     {
         return None;
     }
+    let active_idx = catalog.profile();
     let active = catalog
         .profiles
         .values()
-        .find(|p| Some(p.index) == catalog.profile());
-    let bluetooth = device
-        .properties
-        .get("device.api")
-        .is_some_and(|v| v == "bluez5");
+        .find(|p| Some(p.index) == active_idx);
+    let bluetooth = device.prop("device.api") == Some("bluez5");
+    let mut port_dirs: FastMap<i32, u8> = FastMap::default();
+    if !bluetooth && !catalog.profiles.is_empty() {
+        for port in catalog.ports.values().filter(|p| p.priority > 0) {
+            let bit = match port.direction {
+                sys::SPA_DIRECTION_OUTPUT => 1u8,
+                sys::SPA_DIRECTION_INPUT => 2u8,
+                _ => 0,
+            };
+            if bit != 0 {
+                for &prof in &port.profiles {
+                    *port_dirs.entry(prof).or_default() |= bit;
+                }
+            }
+        }
+    }
     let choices = catalog
         .profiles
         .values()
         .filter(|p| {
-            let is_active = Some(p.index) == catalog.profile();
+            let is_active = Some(p.index) == active_idx;
             (is_active || p.available)
-                && (is_active
-                    || p.name == "off"
-                    || bluetooth
-                    || [
-                        (spa::sys::SPA_DIRECTION_OUTPUT, p.sinks),
-                        (spa::sys::SPA_DIRECTION_INPUT, p.sources),
-                    ]
-                    .iter()
-                    .all(|(direction, count)| {
-                        *count == 0
-                            || catalog.ports.values().any(|port| {
-                                port.priority > 0
-                                    && port.direction == *direction
-                                    && port.profiles.contains(&p.index)
-                            })
-                    }))
+                && (is_active || p.name == "off" || bluetooth || {
+                    let mask = port_dirs.get(&p.index).copied().unwrap_or(0);
+                    (p.sinks == 0 || (mask & 1) != 0) && (p.sources == 0 || (mask & 2) != 0)
+                })
         })
         .collect();
     Some(Card {
@@ -524,6 +458,17 @@ pub(super) fn card<'a>(graph: &Graph, device: &'a Device) -> Option<Card<'a>> {
     })
 }
 
+pub(super) fn card<'a>(graph: &'a Graph, device: &'a Device) -> Option<Card<'a>> {
+    let name = device.prop("device.name")?;
+    let unique = graph
+        .devices
+        .values()
+        .filter(|d| d.prop("device.name") == Some(name))
+        .count()
+        == 1;
+    card_with(device, unique)
+}
+
 pub fn profile_identity(graph: &Graph, name: &str) -> Option<Identity> {
     if !graph.ready || !graph.connected {
         return None;
@@ -531,83 +476,95 @@ pub fn profile_identity(graph: &Graph, name: &str) -> Option<Identity> {
     let device = graph
         .devices
         .values()
-        .find(|d| d.properties.get("device.name").is_some_and(|n| n == name))?;
+        .find(|d| d.prop("device.name") == Some(name))?;
     card(graph, device)?;
-    let serial = device
-        .properties
-        .get("object.serial")
-        .filter(|s| !s.is_empty())?;
     Some(Identity {
         generation: graph.generation.clone(),
         id: device.id,
-        serial: serial.clone(),
+        serial: device.serial()?.to_owned(),
     })
 }
 
 pub fn snapshot(graph: &Graph) -> (Json, Json) {
-    let mut cards = vec![];
-    let mut ports = vec![];
-    for device in graph.devices.values().take(128) {
-        let props = &device.properties;
-        let name = identifier(&json!(props.get("device.name")), 160);
-        if name.is_empty()
-            || graph
-                .devices
-                .values()
-                .filter(|d| d.properties.get("device.name") == Some(&name))
-                .count()
-                != 1
-        {
-            continue;
+    let mut dev_counts: FastMap<&str, u32> = FastMap::default();
+    dev_counts.reserve(graph.devices.len());
+    for d in graph.devices.values() {
+        if let Some(n) = d.prop("device.name") {
+            *dev_counts.entry(n).or_default() += 1;
         }
-        let Some(card) = card(graph, device) else {
+    }
+    let any_ports = graph
+        .devices
+        .values()
+        .take(128)
+        .any(|d| d.catalog.ports.len() > 1);
+    let (mut node_counts, mut by_device): (FastMap<&str, u32>, FastMap<u32, Vec<&Node>>) =
+        (FastMap::default(), FastMap::default());
+    if any_ports {
+        node_counts.reserve(graph.nodes.len());
+        for n in graph.nodes.values() {
+            *node_counts.entry(n.name.as_str()).or_default() += 1;
+            if let Some(dev_id) = n.prop_u32("device.id") {
+                by_device.entry(dev_id).or_default().push(n);
+            }
+        }
+    }
+    let (mut cards, mut ports) = (Vec::new(), Vec::new());
+    for device in graph.devices.values().take(128) {
+        let Some(name) = device.prop("device.name") else {
             continue;
         };
-        let bluetooth = card.bluetooth;
-        let active_name = card.active.map(|p| p.name.as_str()).unwrap_or("off");
-        let mut profiles = card.choices;
-        profiles.sort_by_key(|p| (std::cmp::Reverse(p.priority), p.label.to_lowercase()));
-        let mut seen = BTreeSet::new();
-        let profiles: Vec<_> = profiles
-            .into_iter()
-            .filter(|p| seen.insert(p.name.clone()))
-            .take(64)
-            .map(|p| json!({"value":p.name,"label":p.label,"sinks":p.sinks,"sources":p.sources}))
-            .collect();
-        if !profiles.is_empty() {
-            let description = label(
-                &json!(
-                    props
-                        .get("device.description")
-                        .or_else(|| props.get("device.alias"))
-                ),
-                160,
-            );
-            cards.push(json!({"name":name,"identity":{"generation":graph.generation,"id":device.id,"serial":props.get("object.serial").cloned().unwrap_or_default()},"label":if description.is_empty() {&name} else {&description},
-                "bluetooth":bluetooth,"address":identifier(&json!(props.get("api.bluez5.address").or_else(|| props.get("device.string"))),80),
-                "activeProfile":active_name,"profiles":profiles}));
+        let Some(mut card) = card_with(device, dev_counts.get(name).copied() == Some(1)) else {
+            continue;
+        };
+        if !card.choices.is_empty() {
+            let mut profiles = std::mem::take(&mut card.choices);
+            profiles.sort_by_key(|p| (std::cmp::Reverse(p.priority), p.label.to_lowercase()));
+            let profiles: Vec<_> = profiles
+                .into_iter()
+                .take(64)
+                .map(|p| json!({"value": p.name, "label": p.label, "sinks": p.sinks, "sources": p.sources}))
+                .collect();
+            let desc = device
+                .prop("device.description")
+                .or_else(|| device.prop("device.alias"))
+                .map(|s| clean_label(s, 160))
+                .unwrap_or_default();
+            let addr = device
+                .prop("api.bluez5.address")
+                .or_else(|| device.prop("device.string"))
+                .filter(|s| is_valid_id(s, 80))
+                .unwrap_or("");
+            cards.push(json!({
+                "name": name,
+                "identity": {"generation": graph.generation, "id": device.id, "serial": device.prop("object.serial").unwrap_or("")},
+                "label": if desc.is_empty() { name } else { &desc },
+                "bluetooth": card.bluetooth,
+                "address": addr,
+                "activeProfile": card.active.map(|p| p.name.as_str()).unwrap_or("off"),
+                "profiles": profiles,
+            }));
         }
-        for node in graph.nodes.values() {
-            if node
-                .properties
-                .get("device.id")
-                .and_then(|v| v.parse::<u32>().ok())
-                != Some(device.id)
-            {
-                continue;
-            }
-            let Some(endpoint) = endpoint(graph, node) else {
-                continue;
-            };
-            let direction = endpoint.direction;
-            let choices = &endpoint.choices;
-            let active_port = endpoint.active.map(|p| p.name.as_str()).unwrap_or("");
-            if choices.len() > 1 {
-                let description = label(&json!(node.properties.get("node.description")), 160);
-                ports.push(json!({"direction":direction,"endpoint":node.name,
-                    "identity":{"generation":graph.generation,"id":node.id,"serial":node.serial},
-                    "label":if description.is_empty() {&node.name} else {&description},"activePort":active_port,
-                    "ports":choices.iter().take(64).map(|p| json!({"value":p.name,"label":p.label})).collect::<Vec<_>>()}));
+        if device.catalog.ports.len() > 1 {
+            for &node in by_device.get(&device.id).into_iter().flatten() {
+                let unique = node_counts.get(node.name.as_str()).copied() == Some(1);
+                let Some(ep) = endpoint_with(graph, node, device, unique, Some(&card))
+                    .filter(|ep| ep.choices.len() > 1)
+                else {
+                    continue;
+                };
+                let desc = node
+                    .prop("node.description")
+                    .map(|s| clean_label(s, 160))
+                    .unwrap_or_default();
+                ports.push(json!({
+                    "direction": ep.direction,
+                    "endpoint": node.name,
+                    "identity": node.identity(graph),
+                    "label": if desc.is_empty() { &node.name } else { &desc },
+                    "activePort": ep.active.map(|p| p.name.as_str()).unwrap_or(""),
+                    "ports": ep.choices.iter().take(64).map(|p| json!({"value": p.name, "label": p.label})).collect::<Vec<_>>(),
+                }));
             }
         }
     }
@@ -620,7 +577,7 @@ pub fn snapshot(graph: &Graph) -> (Json, Json) {
     cards.truncate(64);
     ports.sort_by_key(|p| p["direction"] == "input");
     ports.truncate(128);
-    (json!(cards), json!(ports))
+    (Json::Array(cards), Json::Array(ports))
 }
 
 #[cfg(test)]
