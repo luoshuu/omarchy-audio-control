@@ -25,10 +25,10 @@ Panel {
   readonly property bool activeMonitor: !!bar && bar.activeMonitor === true
   readonly property bool serviceReady: !!audioService && audioService.ready
   readonly property var nodes: audioService ? audioService.pipewireNodes : (Pipewire.nodes ? Pipewire.nodes.values : [])
-  readonly property var outputState: serviceReady ? audioService.outputs : null
+  readonly property var outputState: serviceReady && audioService ? audioService.outputs : null
   readonly property var sink: Model.outputDefaultNode(nodes, Pipewire.defaultAudioSink, outputState)
   readonly property var rawSource: Pipewire.defaultAudioSource
-  readonly property var inputLoopbacks: serviceReady ? audioService.inputLoopbacks : null
+  readonly property var inputLoopbacks: serviceReady && audioService ? audioService.inputLoopbacks : null
   readonly property var source: usableInputNode(rawSource) && mutableAudioNode(rawSource) ? rawSource : null
   readonly property bool inputPeakSupported: !!source && !!source.audio && Model.inputPeakSupported(source)
   readonly property var mprisPlayers: Mpris.players ? Mpris.players.values : []
@@ -223,7 +223,7 @@ Panel {
   }
   function outputSinkRouteAvailable(node) {
     let name = Model.nodeName(node)
-    let avail = serviceReady ? audioService.outputs.availability || ({}) : ({})
+    let avail = serviceReady && audioService && audioService.outputs ? audioService.outputs.availability || ({}) : ({})
     if (!name || Model.mapValue(avail, name, true) === false) return false
     let g = Model.isOutputGroupSink(name) ? rulesStore.groupForSink(name) : null
     return !Model.isOutputGroupSink(name) || (!!g && rulesStore.outputGroupAvailable(g))

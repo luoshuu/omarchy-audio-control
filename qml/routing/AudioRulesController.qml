@@ -18,14 +18,14 @@ Item {
   readonly property bool serviceReady: !!service && service.ready
   Component.onDestruction: destroying = true
 
-  readonly property var outputState: serviceReady ? service.outputs : null
+  readonly property var outputState: serviceReady && service ? service.outputs : null
   readonly property var nodeGroups: service && service.nodeGroups ? service.nodeGroups
     : Model.classifyAudioNodes(nodes, service ? service.platformHints : null, outputState)
   readonly property var sinks: nodeGroups.sinks
   readonly property var sources: nodeGroups.sources
-  readonly property var liveSources: sources.filter(n => Model.usableInputNode(n, serviceReady ? service.inputLoopbacks : null, outputState))
-  readonly property var routeSources: sources.filter(n => Model.usableInputNode(n, serviceReady ? service.recordingRouteLoopbacks : null, outputState))
-  readonly property var sinkAvailability: serviceReady ? service.outputs.availability : null
+  readonly property var liveSources: sources.filter(n => Model.usableInputNode(n, serviceReady && service ? service.inputLoopbacks : null, outputState))
+  readonly property var routeSources: sources.filter(n => Model.usableInputNode(n, serviceReady && service ? service.recordingRouteLoopbacks : null, outputState))
+  readonly property var sinkAvailability: serviceReady && service && service.outputs ? service.outputs.availability : null
   readonly property var playbackStreams: nodeGroups.playbackStreams
   readonly property var recordingStreams: nodeGroups.recordingStreams
   readonly property var outputGroups: rules.outputGroups || []
