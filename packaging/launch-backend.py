@@ -67,7 +67,9 @@ def bundled_sha256(root, target, build_id):
         return None
     if (isinstance(metadata, dict) and metadata.get('buildId') == build_id
             and metadata.get('target') == target
-            and isinstance(metadata.get('sha256'), str)):
+            and isinstance(metadata.get('sha256'), str)
+            and len(metadata['sha256']) == 64
+            and all(c in '0123456789abcdef' for c in metadata['sha256'])):
         return metadata['sha256']
     return None
 
@@ -110,7 +112,8 @@ def prepare(root, machine=None, cache_home=None):
     build_id = tools.source_id(root)
     bundled = root/'bin/omarchy-audio-service'
     expected_sha = bundled_sha256(root, target, build_id)
-    if matches(bundled, target, elf_machine, build_id, tools, expected_sha256=expected_sha):
+    if (expected_sha is not None
+            and matches(bundled, target, elf_machine, build_id, tools, expected_sha256=expected_sha)):
         return bundled
     base = Path(cache_home or os.environ.get('XDG_CACHE_HOME') or Path.home()/'.cache')
     if not base.is_absolute():

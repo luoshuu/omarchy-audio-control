@@ -1,471 +1,166 @@
 #!/bin/bash
-
 # Add or remove Setup > Audio in Omarchy's supported user menu extension.
-# Omarchy plugins deliberately have no install hooks, so this helper is an
-# explicit, reversible integration step rather than a hidden config mutation.
-
 set -euo pipefail
 export LC_ALL=C
 
-script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-source "$script_dir/.audio-common"
+source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/.audio-common"
 action=${1:-install}
 menu_file=${AUDIO_CONTROL_MENU_FILE:-${XDG_CONFIG_HOME:-${HOME:?}/.config}/omarchy/extensions/omarchy-menu.jsonc}
 marker="  // Added by ssupt.audio-control"
 entry='  "setup.audio": {"icon":"","label":"Audio","action":"omarchy-shell shell summon ssupt.audio-control '\''{\"view\":\"advanced\"}'\''"}'
-maximum_menu_bytes=1048576
 
-command -v jq >/dev/null || {
-  echo "audio-menu-entry requires jq" >&2
-  exit 1
-}
+command -v python3 >/dev/null || _audio_fail "audio-menu-entry requires python3" || exit 1
+(( $# <= 1 )) && [[ $action == install || $action == remove ]] ||
+  _audio_fail "Usage: audio-menu-entry [install|remove]"
+audio_split_path menu_dir menu_name "$menu_file"
+[[ $action == remove && ! -d $menu_dir ]] && exit 0
+audio_lock_file menu_file "$menu_file" "Audio menu configuration is busy; try again" || exit 1
 
-usage() {
-  echo "Usage: audio-menu-entry [install|remove]" >&2
-  exit 1
-}
+exec python3 -S - "$action" "$menu_file" "$marker" "$entry" <<'PY'
+import json
+import os
+import re
+import stat
+import sys
 
-refresh_menu() {
-  [[ ${AUDIO_CONTROL_SKIP_MENU_REFRESH:-0} == 1 ]] && return
-  command -v omarchy-shell >/dev/null 2>&1 || return
-  omarchy-shell shell call omarchy.menu refresh "" >/dev/null 2>&1 || true
-}
+mode, path, marker, entry = sys.argv[1:5]
+STR = r'"[^"\\\r\n]*(?:\\.[^"\\\r\n]*)*"'
+CMT = r'//[^\n]*|/\*[\s\S]*?\*/'
+JSONC_RE = re.compile(rf'({STR})|({CMT}|,(?=(?:\s|{CMT})*[}}\]]))')
+CMT_RE = re.compile(rf'({STR})|({CMT})')
+STR_RE = re.compile(STR)
+KEY = re.compile(r'[ \t]*,?[ \t]*("setup\.audio")')
+VALUE = re.compile(r'"setup\.audio"\s*:\s*(\S)')
+UNSAFE = 'Could not identify the audio menu entry safely'
+INVALID = 'Audio menu configuration is not valid JSONC'
 
-# jq is the grammar authority after comments and JSONC trailing commas are
-# removed lexically. Neither pass interprets comment markers or commas inside
-# strings, so validating an existing user file cannot be fooled by values such
-# as URLs or escaped quotes. Slurping also rejects concatenated root documents.
-strip_jsonc_comments() {
-  local source=${1:-$menu_file}
-  awk '
-    {
-      line = $0
-      sub(/\r$/, "", line)
-      line_comment = 0
-      for (column = 1; column <= length(line); column++) {
-        character = substr(line, column, 1)
-        next_character = substr(line, column + 1, 1)
-        if (line_comment) break
-        if (block_comment) {
-          if (character == "*" && next_character == "/") {
-            block_comment = 0
-            column++
-          }
-          continue
-        }
-        if (in_string) {
-          printf "%s", character
-          if (escaped) escaped = 0
-          else if (character == "\\") escaped = 1
-          else if (character == "\"") in_string = 0
-          continue
-        }
-        if (character == "\"") {
-          in_string = 1
-          printf "%s", character
-        } else if (character == "/" && next_character == "/") {
-          printf " "
-          line_comment = 1
-          column++
-        } else if (character == "/" && next_character == "*") {
-          printf " "
-          block_comment = 1
-          column++
-        } else {
-          printf "%s", character
-        }
-      }
-      printf "\n"
-      if (in_string) exit 2
-    }
-    END { if (block_comment || in_string) exit 2 }
-  ' < "$source"
-}
+def reject_constant(_):
+    raise ValueError('constant')
 
-strip_jsonc_trailing_commas() {
-  awk '
-    function flush_pending(drop_comma) {
-      if (pending == "") return
-      if (drop_comma) printf "%s", substr(pending, 2)
-      else printf "%s", pending
-      pending = ""
-    }
-    {
-      line = $0
-      for (column = 1; column <= length(line); column++) {
-        character = substr(line, column, 1)
-        if (in_string) {
-          printf "%s", character
-          if (escaped) escaped = 0
-          else if (character == "\\") escaped = 1
-          else if (character == "\"") in_string = 0
-          continue
-        }
-        if (pending != "") {
-          if (character ~ /[[:space:]]/) {
-            pending = pending character
+def strip_cmt(s):
+    return CMT_RE.sub(lambda m: m.group(1) or ' ' * len(m.group(0)), s)
+
+def check_regular():
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        sys.exit('Audio menu configuration is not a regular file')
+    return st
+
+def parse_jsonc(s, err=INVALID):
+    markers = []
+    try:
+        jt = s
+        if (m0 := re.search(r'//|/\*|,\s*[}\]]', s)):
+            start = s.rfind('\n', 0, m0.start()) + 1
+            if (prev := s[:start].rstrip()).endswith(','):
+                start = s.rfind('\n', 0, len(prev) - 1) + 1
+
+            def repl(m):
+                if m.group(1):
+                    return m.group(1)
+                tok = m.group(0)
+                pos = start + m.start()
+                if tok == ',':
+                    before = s[:pos].rstrip()
+                    if before.endswith('*/'):
+                        before = strip_cmt(s[max(0, pos - 4096):pos]).rstrip()
+                    return ',' if before.endswith(('{', '[')) else ' '
+                if mode == 'remove' and tok.startswith('//'):
+                    ms = s.rfind('\n', 0, pos) + 1
+                    if s[ms:pos + len(tok)].removesuffix('\r') == marker:
+                        markers.append((ms, pos + len(tok) + 1))
+                return ' ' * len(tok)
+
+            jt = s[:start] + JSONC_RE.sub(repl, s[start:])
+        obj = json.loads(jt, parse_constant=reject_constant)
+        if not isinstance(obj, dict):
+            raise ValueError('root')
+        return obj, jt, markers
+    except (ValueError, RecursionError):
+        sys.exit(err)
+
+def commit(content):
+    check_regular()
+    tmp = f'{path}.tmp.{os.getpid()}.{os.urandom(4).hex()}'
+    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, 'wb') as out:
+            out.write(content.encode('utf-8'))
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+    if os.environ.get('AUDIO_CONTROL_SKIP_MENU_REFRESH') != '1':
+        import shutil
+        import subprocess
+        if shutil.which('omarchy-shell'):
+            cmd = ['omarchy-shell', 'shell', 'call', 'omarchy.menu', 'refresh', '']
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+st = check_regular()
+if st is None:
+    if mode == 'install':
+        commit(f'{{\n{marker}\n{entry}\n}}\n')
+    raise SystemExit(0)
+if st.st_size > 1048576:
+    sys.exit('Audio menu configuration is too large; refusing to rewrite it')
+try:
+    with open(path, 'rb') as fh:
+        text = fh.read().decode('utf-8')
+except (OSError, UnicodeDecodeError):
+    sys.exit(INVALID)
+obj, jt, marker_lines = parse_jsonc(text)
+
+if mode == 'install':
+    if 'setup.audio' in obj:
+        raise SystemExit(0)
+    close_pos = jt.rfind('}')
+    trail = ',' in strip_cmt(text[len(jt[:close_pos].rstrip()):close_pos])
+    lstart = text.rfind('\n', 0, close_pos) + 1
+    prefix = text[lstart:close_pos]
+    ins = ('  ,' + entry[2:]) if (obj and not trail) else entry
+    tail = text[close_pos:] + ('' if text.endswith('\n') else '\n')
+    if not prefix.strip():
+        new_text = f'{text[:lstart]}{marker}\n{ins}\n{prefix}{tail}'
+    else:
+        indent = re.match(r'[ \t]*', prefix).group(0)
+        new_text = f'{text[:close_pos]}\n{marker}\n{ins}\n{indent}{tail}'
+    parse_jsonc(new_text, 'Could not create a valid audio menu configuration')
+else:
+    new_text = None
+    for ms, me in marker_lines:
+        key = KEY.match(text, me)
+        if not key or not (value := VALUE.match(jt, key.start(1))):
             continue
-          }
-          if (character == "}" || character == "]") flush_pending(1)
-          else flush_pending(0)
-        }
-        if (character == "\"") {
-          in_string = 1
-          printf "%s", character
-        } else if (character == ",") {
-          pending = ","
-        } else {
-          printf "%s", character
-        }
-      }
-      if (pending != "") pending = pending "\n"
-      else printf "\n"
-    }
-    END { flush_pending(0) }
-  '
-}
-
-validate_menu() {
-  local source=${1:-$menu_file}
-  strip_jsonc_comments "$source" | strip_jsonc_trailing_commas |
-    jq -e -s 'length == 1 and (.[0] | type == "object")' >/dev/null 2>&1
-}
-
-menu_has_entry() {
-  local source=${1:-$menu_file}
-  strip_jsonc_comments "$source" | strip_jsonc_trailing_commas |
-    jq -e -s 'length == 1 and (.[0] | type) == "object"
-      and (.[0] | has("setup.audio"))' >/dev/null 2>&1
-}
-
-# Locate the root object for installation or the marked root property for
-# removal. Offsets are bytes so edits preserve comments and adjacent properties.
-inspect_menu() {
-  awk -v mode="${1:-install}" -v marker="$marker" '
-    function invalid() { exit 2 }
-    function finish_entry(delimiter) {
-      if (!marked_entry) return
-      entry_end = last_position + 1
-      entry_end_line = last_line
-      if (entry_comment && entry_comment < entry_end) invalid()
-      if (delimiter == ",") remove_comma = position
-      else if (preceding_comma >= line_start[entry_start_line])
-        remove_comma = preceding_comma
-      marked_entry = 0
-    }
-    {
-      line = $0
-      sub(/\r$/, "", line)
-      line_start[NR] = size
-      size += length($0) + 1
-      if (mode == "remove") lines[NR] = $0
-      for (column = 1; column <= length(line); column++) {
-        character = substr(line, column, 1)
-        next_character = substr(line, column + 1, 1)
-        position = line_start[NR] + column - 1
-
-        if (block_comment) {
-          if (character == "*" && next_character == "/") {
-            block_comment = 0
-            column++
-          }
-          continue
-        }
-        if (in_string) {
-          if (escaped) {
-            string_value = string_value character
-            escaped = 0
-          } else if (character == "\\") {
-            string_value = string_value character
-            escaped = 1
-          } else if (character == "\"") {
-            in_string = 0
-            last_significant = "\""
-            last_position = position
-            last_line = NR
-            if (key_candidate) {
-              pending_key = (string_value == "setup.audio")
-              key_candidate = 0
-            }
-          } else {
-            string_value = string_value character
-          }
-          continue
-        }
-
-        if (character == "/" && next_character == "/") {
-          if (mode == "remove" && object_depth == 1 && array_depth == 0 &&
-              line == marker) marker_line = NR
-          if (!entry_comment && (marked_entry || pending_key)) entry_comment = position
-          break
-        }
-        if (character == "/" && next_character == "*") {
-          block_comment = 1
-          if (!entry_comment && (marked_entry || pending_key)) entry_comment = position
-          column++
-          continue
-        }
-        if (character ~ /[[:space:]]/) continue
-        if (root_closed) invalid()
-
-        if (pending_key) {
-          if (character == ":") {
-            entry_count++
-            if (entry_count > 1) invalid()
-            has_entry = 1
-            if (mode == "remove" && key_marker_line) {
-              entry_marker_line = key_marker_line
-              entry_start = key_position
-              entry_start_line = key_line
-              preceding_comma = root_comma
-              marked_entry = 1
-            }
-            pending_key = 0
-            expect_key = 0
+        es = key.start(1)
+        # Count nesting on the shorter side of the key, ignoring strings.
+        half, sign = (jt[:es], 1) if es <= len(jt) - es else (jt[es:], -1)
+        bare = STR_RE.sub('', half)
+        if sign * (bare.count('{') - bare.count('}')) != 1 or bare.count('[') != bare.count(']'):
             continue
-          }
-          pending_key = 0
-        }
-
-        if (!root_started) {
-          if (character != "{") invalid()
-          root_started = 1
-          object_depth = 1
-          expect_key = 1
-          continue
-        }
-
-        if (object_depth == 1 && array_depth == 0 && (character == "," || character == "}")) {
-          finish_entry(character)
-          if (character == ",") root_comma = position
-        }
-        last_position = position
-        last_line = NR
-        if (character == "\"") {
-          in_string = 1
-          escaped = 0
-          string_value = ""
-          key_candidate = (object_depth == 1 && array_depth == 0 && expect_key)
-          if (key_candidate && mode == "remove") {
-            entry_comment = 0
-            key_position = position
-            key_line = NR
-            key_marker_line = 0
-            if (marker_line && NR == marker_line + 1 &&
-                substr(line, 1, column - 1) ~ /^[[:space:]]*,?[[:space:]]*$/)
-              key_marker_line = marker_line
-          }
-          if (object_depth == 1 && array_depth == 0) has_content = 1
-          continue
-        }
-        if (character == "{") {
-          if (object_depth == 1 && array_depth == 0) has_content = 1
-          object_depth++
-          continue
-        }
-        if (character == "}") {
-          if (object_depth <= 0) invalid()
-          if (object_depth == 1 && array_depth == 0) {
-            root_trailing_comma = (last_significant == ",")
-            closing_line = NR
-            closing_column = column
-            object_depth = 0
-            root_closed = 1
-          } else {
-            object_depth--
-            last_significant = "}"
-          }
-          continue
-        }
-        if (character == "[") {
-          if (object_depth == 1 && array_depth == 0) has_content = 1
-          array_depth++
-          continue
-        }
-        if (character == "]") {
-          if (array_depth <= 0) invalid()
-          array_depth--
-          last_significant = "]"
-          continue
-        }
-        if (object_depth == 1 && array_depth == 0) {
-          if (character == ",") expect_key = 1
-          else if (character == ":") expect_key = 0
-          has_content = 1
-        }
-        last_significant = character
-      }
-      # JSON strings cannot contain a literal newline.
-      if (in_string) invalid()
-    }
-    END {
-      if (!root_started || !root_closed || object_depth != 0 || array_depth != 0 ||
-          block_comment || in_string) exit 2
-      if (mode == "remove") {
-        if (!entry_marker_line) exit
-        marker_start = line_start[entry_marker_line]
-        marker_end = line_start[entry_marker_line + 1]
-        prefix = substr(lines[entry_start_line], 1, entry_start - line_start[entry_start_line])
-        suffix = substr(lines[entry_end_line], entry_end - line_start[entry_end_line] + 1)
-        if ((prefix ~ /^[[:space:]]*$/ ||
-             (remove_comma < entry_start &&
-              remove_comma >= line_start[entry_start_line])) && suffix ~ /^[[:space:]]*$/) {
-          entry_start = line_start[entry_start_line]
-          entry_end = line_start[entry_end_line] + length(lines[entry_end_line]) + 1
-          if (remove_comma >= entry_start && remove_comma < entry_end) remove_comma = 0
-        }
-        printf "%d\t%d\t%d\t%d\t%d\n", marker_start, marker_end, entry_start, entry_end, remove_comma
-        exit
-      }
-      printf "%d\t%d\t%d\t%d\t%d\n", closing_line, closing_column,
-        has_entry ? 1 : 0, has_content ? 1 : 0, root_trailing_comma ? 1 : 0
-    }
-  ' < "$menu_file"
-}
-
-active_menu_tmp=""
-trap '[[ -n ${active_menu_tmp:-} ]] && rm -f -- "$active_menu_tmp"' EXIT
-
-check_menu_regular() {
-  if [[ -L $menu_file || (-e $menu_file && ! -f $menu_file) ]]; then
-    echo "Audio menu configuration is not a regular file" >&2
-    return 1
-  fi
-}
-
-install_entry() {
-  if [[ ! -f $menu_file ]]; then
-    active_menu_tmp=$(mktemp -- "${menu_file}.tmp.XXXXXX")
-    printf '{\n%s\n%s\n}\n' "$marker" "$entry" >"$active_menu_tmp"
-    validate_menu "$active_menu_tmp" || exit 1
-    check_menu_regular || exit 1
-    chmod 600 -- "$active_menu_tmp"
-    mv -f -- "$active_menu_tmp" "$menu_file"
-    active_menu_tmp=""
-    refresh_menu
-    return
-  fi
-
-  validate_menu || {
-    echo "Audio menu configuration is not valid JSONC" >&2
-    exit 1
-  }
-  # Let the JSON parser decode escaped property names. The positional lexer
-  # below deliberately keeps raw spelling for safe line edits, so on its own
-  # it would miss an existing key such as "setup\u002eaudio" and create a
-  # second semantic property.
-  menu_has_entry && return 0
-  inspection=$(inspect_menu) || {
-    echo "Audio menu configuration is not valid JSONC" >&2
-    exit 1
-  }
-  IFS=$'\t' read -r closing_line closing_column has_entry has_content \
-    has_trailing_comma <<<"$inspection"
-  (( has_entry == 0 )) || return 0
-
-  mapfile -t lines <"$menu_file"
-  closing=$((closing_line - 1))
-  (( closing >= 0 && closing < ${#lines[@]} && closing_column > 0 )) || {
-    echo "Could not locate the menu object's closing brace" >&2
-    exit 1
-  }
-
-  active_menu_tmp=$(mktemp -- "${menu_file}.tmp.XXXXXX")
-  for (( i = 0; i < ${#lines[@]}; i++ )); do
-    if (( i == closing )); then
-      line=${lines[$i]}
-      prefix=${line:0:closing_column-1}
-      if [[ $prefix =~ ^[[:space:]]*$ ]]; then
-        closing_text=$line
-      else
-        indent=${line%%[![:space:]]*}
-        closing_text="${indent}${line:closing_column-1}"
-        printf '%s\n' "$prefix"
-      fi
-      printf '%s\n' "$marker"
-      if (( has_content && ! has_trailing_comma )); then
-        printf '  ,%s\n' "${entry#  }"
-      else
-        printf '%s\n' "$entry"
-      fi
-      printf '%s\n' "$closing_text"
-      continue
-    fi
-    printf '%s\n' "${lines[$i]}"
-  done >"$active_menu_tmp"
-  validate_menu "$active_menu_tmp" || {
-    echo "Could not create a valid audio menu configuration" >&2
-    exit 1
-  }
-  check_menu_regular || exit 1
-  chmod 600 -- "$active_menu_tmp"
-  mv -f -- "$active_menu_tmp" "$menu_file"
-  active_menu_tmp=""
-  refresh_menu
-}
-
-remove_entry() {
-  local edits marker_start marker_end entry_start entry_end comma menu_text
-  [[ -f $menu_file ]] || return
-  validate_menu || {
-    echo "Audio menu configuration is not valid JSONC" >&2
-    exit 1
-  }
-  edits=$(inspect_menu remove) || {
-    echo "Could not identify the audio menu entry safely" >&2
-    exit 1
-  }
-  [[ -n $edits ]] || return 0
-  IFS=$'\t' read -r marker_start marker_end entry_start entry_end comma <<<"$edits"
-  IFS= read -r -d '' menu_text <"$menu_file" || true
-  active_menu_tmp=$(mktemp -- "${menu_file}.tmp.XXXXXX")
-  if (( comma >= entry_end )); then
-    menu_text=${menu_text:0:comma}${menu_text:comma+1}
-  fi
-  menu_text=${menu_text:0:entry_start}${menu_text:entry_end}
-  menu_text=${menu_text:0:marker_start}${menu_text:marker_end}
-  if (( comma > 0 && comma < entry_start )); then
-    if (( comma >= marker_end )); then
-      comma=$((comma - marker_end + marker_start))
-    fi
-    menu_text=${menu_text:0:comma}${menu_text:comma+1}
-  fi
-  printf '%s' "$menu_text" >"$active_menu_tmp"
-  # jq also catches an escaped spelling of the key left by a duplicate entry.
-  if ! validate_menu "$active_menu_tmp" || menu_has_entry "$active_menu_tmp"; then
-    echo "Could not remove the audio menu entry safely" >&2
-    exit 1
-  fi
-  check_menu_regular || exit 1
-  chmod 600 -- "$active_menu_tmp"
-  mv -f -- "$active_menu_tmp" "$menu_file"
-  active_menu_tmp=""
-  refresh_menu
-}
-
-[[ $action == install || $action == remove ]] || usage
-
-menu_dir=$(dirname -- "$menu_file")
-if [[ $action == remove && ! -d $menu_dir ]]; then
-  exit 0
-fi
-mkdir -p -- "$menu_dir"
-resolved_menu_dir=$(readlink -f -- "$menu_dir") || {
-  echo "The audio menu directory is not safe" >&2
-  exit 1
-}
-menu_file="$resolved_menu_dir/$(basename -- "$menu_file")"
-audio_open_lock_path "${menu_file}.lock" 9 \
-  "Audio menu configuration is busy; try again" || exit 1
-check_menu_regular || exit 1
-if [[ -e $menu_file ]] &&
-    (( $(stat -c %s -- "$menu_file" 2>/dev/null || printf '%s' "$((maximum_menu_bytes + 1))") > maximum_menu_bytes )); then
-  echo "Audio menu configuration is too large; refusing to rewrite it" >&2
-  exit 1
-fi
-
-if [[ $action == install ]]; then
-  install_entry
-else
-  remove_entry
-fi
+        _, ee = json.JSONDecoder().raw_decode(jt, value.start(1))
+        if new_text is not None or strip_cmt(text[es:ee]) != text[es:ee]:
+            sys.exit(UNSAFE)
+        # Prefer the following comma, including a trailing comma hidden in jt.
+        delimiter = re.compile(r'\s*[,}]').match(jt, ee)
+        if not delimiter:
+            sys.exit(UNSAFE)
+        comma = strip_cmt(text[ee:delimiter.end()]).find(',')
+        before = text[me:es]
+        after = text[ee:]
+        keep_line = bool(after.partition('\n')[0].strip())
+        if comma >= 0:
+            after = after[:comma] + after[comma + 1:]
+        else:
+            before = before.replace(',', '')
+        new_text = text[:ms] + (before + after if keep_line or before.strip() else after.partition('\n')[2])
+    if new_text is None:
+        raise SystemExit(0)
+    error = 'Could not remove the audio menu entry safely'
+    if 'setup.audio' in parse_jsonc(new_text, error)[0]:
+        sys.exit(UNSAFE if '"setup.audio"' in new_text else error)
+commit(new_text)
+PY

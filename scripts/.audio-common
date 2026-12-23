@@ -1,241 +1,218 @@
 #!/bin/bash
 
-# Shared runtime setup for helpers that talk to PipeWire. The XDG runtime
-# directory is normally private; the /tmp fallback must create its own
-# user-owned directory so another local user cannot pre-place a FIFO or symlink
-# at a predictable lock/capture path and stall a shell process on open.
+# Shared runtime, locking, bounded capture, and JSON store helpers for PipeWire scripts.
+
+_audio_fail() {
+  echo "$1" >&2
+  return "${2:-1}"
+}
+
+audio_trim_slashes() {
+  local -n __trim=$1
+  [[ -n $__trim ]] || return 0
+  __trim=${__trim%"${__trim##*[!/]}"}
+  __trim=${__trim:-/}
+}
+
+audio_split_path() {
+  local -n __dir=$1 __base=$2
+  local path=$3
+  audio_trim_slashes path
+  __base=${path##*/}
+  __dir=${path%"$__base"}
+  __dir=${__dir:-.}
+  audio_trim_slashes __dir
+}
+
+_audio_check_dir_mode() {
+  local dir=$1 allow_sticky=$2 msg=$3 stat_out mode owner
+  stat_out=$(stat -c '%a %u' -- "$dir" 2>/dev/null) || return 1
+  read -r mode owner <<<"$stat_out"
+  [[ $mode =~ ^[0-7]{3,4}$ && $owner =~ ^[0-9]+$ ]] || _audio_fail "The audio lock directory is not safe" || return 1
+  (( (8#${mode: -3} & 0022) == 0 )) ||
+    { (( allow_sticky && (8#$mode & 01000) != 0 )) && [[ $owner == 0 ]]; } ||
+    _audio_fail "$msg" || return 1
+}
+
 audio_prepare_private_runtime() {
-  local runtime_base mode permissions
-  if [[ -n ${AUDIO_CONTROL_PRIVATE_RUNTIME_DIR:-} ]]; then
-    runtime_base=$AUDIO_CONTROL_PRIVATE_RUNTIME_DIR
-  elif [[ -n ${XDG_RUNTIME_DIR:-} ]]; then
-    runtime_base=$XDG_RUNTIME_DIR
-  else
-    runtime_base=/tmp/omarchy-audio-control-${UID}
-    if [[ ! -e $runtime_base && ! -L $runtime_base ]]; then
-      mkdir -m 700 -- "$runtime_base" 2>/dev/null || true
-    fi
-    if [[ -L $runtime_base || ! -d $runtime_base || ! -O $runtime_base ]]; then
-      echo "Could not create a private audio runtime directory" >&2
-      return 1
-    fi
-    chmod 700 -- "$runtime_base" || return 1
+  local base=${AUDIO_CONTROL_PRIVATE_RUNTIME_DIR:-${XDG_RUNTIME_DIR:-}}
+  if [[ -z $base ]]; then
+    base=/tmp/omarchy-audio-control-${UID}
+    [[ -e $base || -L $base ]] || mkdir -m 700 -- "$base" 2>/dev/null || true
+    [[ ! -L $base && -d $base && -O $base ]] ||
+      _audio_fail "Could not create a private audio runtime directory" || return 1
+    chmod 700 -- "$base" || return 1
   fi
-
-  while [[ $runtime_base == */ && $runtime_base != / ]]; do
-    runtime_base=${runtime_base%/}
-  done
-  if [[ $runtime_base != /* || -L $runtime_base || ! -d $runtime_base || ! -O $runtime_base ]]; then
-    echo "The audio runtime directory is not private to this user" >&2
-    return 1
-  fi
-  mode=$(stat -c '%a' -- "$runtime_base" 2>/dev/null) || return 1
-  if [[ ! $mode =~ ^[0-7]{3,4}$ ]]; then
-    echo "The audio runtime directory permissions are invalid" >&2
-    return 1
-  fi
-  permissions=${mode: -3}
-  if (( (8#$permissions & 0022) != 0 )); then
-    echo "The audio runtime directory is writable by another user" >&2
-    return 1
-  fi
-
-  AUDIO_CONTROL_PRIVATE_RUNTIME_DIR=$runtime_base
+  audio_trim_slashes base
+  [[ $base == /* && ! -L $base && -d $base && -O $base ]] ||
+    _audio_fail "The audio runtime directory is not private to this user" || return 1
+  _audio_check_dir_mode "$base" 0 "The audio runtime directory is writable by another user" || return 1
+  AUDIO_CONTROL_PRIVATE_RUNTIME_DIR=$base
 }
 
-_audio_close_fd() {
-  if [[ ${1:-} == 9 ]]; then
-    exec 9>&-
-  elif [[ ${1:-} == 8 ]]; then
-    exec 8>&-
-  fi
-}
-
-# Open a persistent lock without following a pre-placed symlink or blocking on
-# a FIFO. Noclobber makes first creation atomic; the descriptor/path identity
-# checks protect the subsequent append open in normal private or sticky dirs.
+# Open a persistent lock without following symlinks or blocking on a FIFO.
 audio_open_lock_path() {
-  local lock_path=${1:-}
-  local descriptor=${2:-}
-  local busy_message=${3:-Another audio change is still finishing; try again}
-  local wait_seconds=${4:-5}
-  local lock_dir directory_mode directory_permissions directory_sticky directory_owner
-  local owner links path_identity descriptor_identity attempt
-  [[ -n $lock_path && $descriptor =~ ^[89]$
-      && $wait_seconds =~ ^[0-9]+([.][0-9]+)?$ ]] || return 1
-  lock_dir=$(dirname -- "$lock_path") || return 1
-  lock_dir=$(readlink -f -- "$lock_dir") || {
-    echo "The audio lock directory is not safe" >&2
-    return 1
-  }
-  [[ -d $lock_dir ]] || {
-    echo "The audio lock directory is not safe" >&2
-    return 1
-  }
-  # Pin the open to the directory whose permissions we check. The lock file
-  # itself must still be a private regular file with one link, never a symlink.
-  lock_path="$lock_dir/$(basename -- "$lock_path")" || return 1
-  read -r directory_mode directory_owner < <(stat -Lc '%a %u' -- "$lock_dir" 2>/dev/null) || return 1
-  if [[ ! $directory_mode =~ ^[0-7]{3,4}$ || ! $directory_owner =~ ^[0-9]+$ ]]; then
-    echo "The audio lock directory is not safe" >&2
-    return 1
-  fi
-  directory_permissions=${directory_mode: -3}
-  directory_sticky=0
-  (( (8#$directory_mode & 01000) != 0 )) && directory_sticky=1
-  if (( (8#$directory_permissions & 0022) != 0 )); then
-    if (( directory_sticky == 0 )) || { [[ $directory_owner != 0 && $directory_owner != "$UID" ]]; }; then
-      echo "The audio lock directory is writable by another user" >&2
-      return 1
-    fi
-  fi
-
+  local lock_path=${1:-} fd=${2:-} busy=${3:-Another audio change is still finishing; try again} wait_s=${4:-5}
+  local lock_dir lock_name pre_id fd_info fd_id post_id attempt
+  [[ -n $lock_path && $fd =~ ^[89]$ && $wait_s =~ ^[0-9]+([.][0-9]+)?$ ]] || return 1
+  audio_split_path lock_dir lock_name "$lock_path"
+  [[ -n $lock_name && $lock_name != . && $lock_name != .. ]] || return 1
+  lock_dir=$(readlink -f -- "$lock_dir") && [[ -d $lock_dir ]] ||
+    _audio_fail "The audio lock directory is not safe" || return 1
+  AUDIO_LOCK_DIR=$lock_dir
+  lock_path="${lock_dir%/}/$lock_name"
+  _audio_check_dir_mode "$lock_dir" 1 "The audio lock directory is writable by another user" || return 1
   for (( attempt = 0; attempt < 5; attempt++ )); do
-    if [[ ! -e $lock_path && ! -L $lock_path ]]; then
-      (umask 077; set -o noclobber; : >"$lock_path") 2>/dev/null || true
-    fi
-    if [[ -L $lock_path || ! -f $lock_path ]]; then
-      echo "The audio lock is not a regular file" >&2
-      return 1
-    fi
-    read -r owner links < <(stat -c '%u %h' -- "$lock_path" 2>/dev/null) || return 1
-    if [[ $owner != "$UID" || $links != 1 ]]; then
-      echo "The audio lock is not private to this user" >&2
-      return 1
-    fi
-
-    if [[ $descriptor == 9 ]]; then
+    [[ -e $lock_path || -L $lock_path ]] || (umask 077; set -o noclobber; : >"$lock_path") 2>/dev/null || true
+    [[ ! -L $lock_path && -f $lock_path ]] || _audio_fail "The audio lock is not a regular file" || return 1
+    pre_id=$(stat -c '%d:%i:%u:%h' -- "$lock_path" 2>/dev/null) || return 1
+    [[ $pre_id == *":$UID:1" ]] || _audio_fail "The audio lock is not private to this user" || return 1
+    if [[ $fd == 9 ]]; then
       exec 9>>"$lock_path" || return 1
     else
       exec 8>>"$lock_path" || return 1
     fi
-    if [[ -L $lock_path ]]; then
-      _audio_close_fd "$descriptor"
-      echo "The audio lock changed while it was being opened" >&2
+    fd_info=$(stat -Lc '%d:%i:%u:%h %a' -- "/proc/$BASHPID/fd/$fd" 2>/dev/null || true)
+    fd_id=${fd_info%% *}
+    if [[ -z $fd_info || -L $lock_path || $fd_id != "$pre_id" || ! -f /proc/$BASHPID/fd/$fd ]]; then
+      exec {fd}>&-
+      [[ -n $fd_info ]] && echo "The audio lock changed while it was being opened" >&2
       return 1
     fi
-    path_identity=$(stat -c '%d:%i:%u:%h' -- "$lock_path" 2>/dev/null) || {
-      _audio_close_fd "$descriptor"
-      return 1
-    }
-    descriptor_identity=$(stat -Lc '%d:%i:%u:%h' \
-      -- "/proc/$BASHPID/fd/$descriptor" 2>/dev/null) || {
-      _audio_close_fd "$descriptor"
-      return 1
-    }
-    if [[ $path_identity != "$descriptor_identity" ||
-        $descriptor_identity != *":$UID:1" || ! -f /proc/$BASHPID/fd/$descriptor ]]; then
-      _audio_close_fd "$descriptor"
-      echo "The audio lock changed while it was being opened" >&2
-      return 1
+    if { [[ ${fd_info#* } == 600 ]] || chmod 600 -- "/proc/$BASHPID/fd/$fd"; } && flock -w "$wait_s" "$fd"; then
+      # Re-verify via lstat after flock so unlinking/recreating cannot split exclusion.
+      post_id=$(stat -c '%d:%i:%u:%h' -- "$lock_path" 2>/dev/null || true)
+      [[ -n $post_id && $post_id == "$fd_id" ]] && return 0
+      exec {fd}>&-
+      continue
     fi
-    chmod 600 -- "/proc/$BASHPID/fd/$descriptor" || {
-      _audio_close_fd "$descriptor"
-      return 1
-    }
-    flock -w "$wait_seconds" "$descriptor" || {
-      _audio_close_fd "$descriptor"
-      echo "$busy_message" >&2
-      return 1
-    }
-    # Re-verify inode identity after acquiring flock so unlinking/recreating the
-    # lock file while waiting cannot split mutual exclusion across two inodes.
-    if [[ ! -L $lock_path ]]; then
-      path_identity=$(stat -c '%d:%i:%u:%h' -- "$lock_path" 2>/dev/null || true)
-      descriptor_identity=$(stat -Lc '%d:%i:%u:%h' \
-        -- "/proc/$BASHPID/fd/$descriptor" 2>/dev/null || true)
-      if [[ -n $path_identity && $path_identity == "$descriptor_identity" &&
-          $descriptor_identity == *":$UID:1" ]]; then
-        return 0
-      fi
-    fi
-    _audio_close_fd "$descriptor"
+    exec {fd}>&-
+    _audio_fail "$busy" || return 1
   done
-  echo "The audio lock changed while waiting" >&2
-  return 1
+  _audio_fail "The audio lock changed while waiting"
 }
 
-audio_open_lock() {
-  local lock_name=${1:-}
-  local descriptor=${2:-}
-  local busy_message=${3:-Another audio change is still finishing; try again}
-  local lock_path
-  [[ $lock_name =~ ^[a-z0-9-]+$ && $descriptor =~ ^[89]$ ]] || return 1
-  audio_prepare_private_runtime || return 1
-
-  lock_path=$AUDIO_CONTROL_PRIVATE_RUNTIME_DIR/$lock_name.lock
-  audio_open_lock_path "$lock_path" "$descriptor" "$busy_message"
+audio_lock_file() {
+  local -n __target_ref=$1
+  local dir base
+  audio_split_path dir base "$2"
+  [[ -d $dir ]] || mkdir -p -- "$dir" || return 1
+  audio_open_lock_path "$2.lock" 9 "$3" || return 1
+  __target_ref="${AUDIO_LOCK_DIR%/}/$base"
 }
 
 audio_acquire_mutation_lock() {
-  local busy_message=${1:-Another audio change is still finishing; try again}
-  # The Rust coordinator holds this same lock for the complete transaction,
-  # including every scene step. Its child inherits the open file description.
-  # Validate that descriptor against the normal lock path before reusing it.
+  audio_prepare_private_runtime || return 1
+  local prefix="$AUDIO_CONTROL_PRIVATE_RUNTIME_DIR/omarchy-audio-mutation"
   if [[ ${AUDIO_CONTROL_COORDINATOR_LOCK:-} == 197 ]]; then
-    audio_prepare_private_runtime || return 1
-    local inherited_path="$AUDIO_CONTROL_PRIVATE_RUNTIME_DIR/omarchy-audio-mutation.lock"
-    local inherited_identity inherited_file
-    [[ ! -L $inherited_path && -f $inherited_path && -O $inherited_path ]] || return 1
-    inherited_identity=$(stat -c '%d:%i:%u:%h' -- "$inherited_path") || return 1
-    inherited_file=$(stat -Lc '%d:%i:%u:%h' -- "/proc/$BASHPID/fd/197") || return 1
-    [[ $inherited_identity == "$inherited_file" && $inherited_identity == *":$UID:1" ]] || return 1
+    local path="$prefix.lock" path_id fd_id
+    [[ ! -L $path && -f $path && -O $path ]] || return 1
+    path_id=$(stat -c '%d:%i:%u:%h' -- "$path") || return 1
+    fd_id=$(stat -Lc '%d:%i:%u:%h' -- "/proc/$BASHPID/fd/197") || return 1
+    [[ $path_id == "$fd_id" && $path_id == *":$UID:1" ]] || return 1
     flock -w 5 197
-    return $?
-  fi
-  # Match Rust and companion plugin lock order: legacy UID-suffixed lock first,
-  # then the shared mutation lock.
-  audio_open_lock "omarchy-audio-mutation-${UID}" 8 "$busy_message" || return 1
-  if ! audio_open_lock omarchy-audio-mutation 9 "$busy_message"; then
-    _audio_close_fd 8
-    return 1
+  else
+    audio_open_lock_path "$prefix-${UID}.lock" 8 "${1:-}" || return 1
+    audio_open_lock_path "$prefix.lock" 9 "${1:-}" || { exec 8>&-; return 1; }
   fi
 }
 
-# Capture command output without allowing a malfunctioning audio service to
-# grow an unbounded shell variable. The producer and limiter are both checked;
-# output one byte over the ceiling is rejected rather than silently truncated.
 audio_capture_bounded() {
-  local __audio_destination=${1:-}
-  local __audio_maximum=${2:-}
+  local __dest=${1:-} __max=${2:-}
   shift 2 || return 1
-  [[ $__audio_destination =~ ^[A-Za-z_][A-Za-z0-9_]*$ \
-      && $__audio_maximum =~ ^[1-9][0-9]*$ \
+  [[ $__dest =~ ^[A-Za-z_][A-Za-z0-9_]*$ && $__max =~ ^[1-9][0-9]*$ \
       && -n ${AUDIO_CONTROL_PRIVATE_RUNTIME_DIR:-} ]] || return 1
+  local __tmp __val="" __rc=0
+  local -
+  set -o pipefail
+  __tmp=$(mktemp -- "$AUDIO_CONTROL_PRIVATE_RUNTIME_DIR/.audio-capture.XXXXXX") || return 1
+  # read -d '' exits 0 on NUL and 1 at clean EOF.
+  if "$@" 2>/dev/null | head -c "$((__max + 1))" >"$__tmp"; then
+    local LC_ALL=C
+    IFS= read -r -d '' __val <"$__tmp" || __rc=$?
+  fi
+  rm -f -- "$__tmp"
+  (( __rc == 1 && ${#__val} <= __max )) || return 1
+  __val=${__val%"${__val##*[!$'\n']}"}
+  printf -v "$__dest" '%s' "$__val"
+}
 
-  local __audio_capture __audio_size __audio_value
-  local -a __audio_pipeline_status
-  __audio_capture=$(mktemp -- \
-    "$AUDIO_CONTROL_PRIVATE_RUNTIME_DIR/.audio-capture.XXXXXX") || return 1
-  # Inspect both commands explicitly instead of relying on the caller to have
-  # enabled pipefail before sourcing this file.
-  { "$@" 2>/dev/null | head -c "$((__audio_maximum + 1))" >"$__audio_capture"
-    __audio_pipeline_status=("${PIPESTATUS[@]}")
-  } || true
-  if (( ${#__audio_pipeline_status[@]} != 2
-      || __audio_pipeline_status[0] != 0
-      || __audio_pipeline_status[1] != 0 )); then
-    rm -f -- "$__audio_capture"
-    return 1
+AUDIO_UNSAFE_RE='[\u0000-\u001f\u007f-\u009f\u200e\u200f\u2028-\u202e\u2066-\u2069]'
+AUDIO_JQ_COMMON='
+  def arr($v): if ($v | type) == "array" then $v else [] end;
+  def obj($v): if ($v | type) == "object" then $v else {} end;
+  def valid_id($m): type == "string" and length > 0 and length <= $m and (test("'"$AUDIO_UNSAFE_RE"'") | not);
+  def id($m): select(valid_id($m));
+  def id_or_empty($m): if valid_id($m) then . else "" end;
+  def clean($m): if type == "string" then
+    gsub("[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]"; " ")
+    | gsub("[[:space:]]+"; " ") | sub("^ +"; "") | sub(" +$"; "") | .[0:$m] else "" end;
+  def dedup(key; $max):
+    reverse | reduce .[] as $x ({s: {}, v: []}; ($x | key) as $k
+      | if .s | has($k) then . else .s[$k] = true | .v += [$x] end) | .v[:$max] | reverse;
+'
+
+audio_validate_identifier() {
+  local value=$1 maximum=$2 LC_ALL=C
+  [[ -n $value && $value != *[[:cntrl:]]* ]] || return 1
+  if [[ $value =~ ^[[:print:]]+$ ]]; then
+    (( ${#value} <= maximum ))
+  else
+    jq -ne --arg v "$value" --argjson m "$maximum" "$AUDIO_JQ_COMMON \$v | valid_id(\$m)" >/dev/null
   fi
-  __audio_size=$(stat -c '%s' -- "$__audio_capture" 2>/dev/null) || {
-    rm -f -- "$__audio_capture"
-    return 1
-  }
-  if (( __audio_size > __audio_maximum )); then
-    rm -f -- "$__audio_capture"
-    return 1
+}
+
+audio_normalize_string() {
+  local -n __norm=$1
+  local value=$2 maximum=$3 LC_ALL=C
+  if [[ $value =~ ^[[:print:]]*$ ]]; then
+    local IFS=' '
+    local -a __words
+    read -ra __words <<<"$value"
+    __norm=${__words[*]}
+    __norm=${__norm:0:maximum}
+  else
+    __norm=$(jq -nr --arg v "$value" --argjson m "$maximum" "$AUDIO_JQ_COMMON \$v | clean(\$m)")
   fi
-  # Bash variables cannot represent NUL bytes and command substitution would
-  # silently delete them. Reject binary output before importing it; otherwise
-  # two distinct PipeWire identifiers separated by NUL could collapse into a
-  # third string that passes later identity checks.
-  if ! LC_ALL=C tr -d '\000' <"$__audio_capture" |
-      cmp -s -- "$__audio_capture" -; then
-    rm -f -- "$__audio_capture"
-    return 1
+}
+
+_audio_check_store() {
+  [[ $1 == /* ]] || _audio_fail "$2 path must be absolute" || return 1
+  [[ ! -L $1 && (! -e $1 || -f $1) ]] || _audio_fail "$2 are not stored in a regular file" || return 1
+  [[ -z ${3:-} || ! -e $1 ]] || (( $(stat -c %s -- "$1" 2>/dev/null || printf '%s' 1048577) <= 1048576 )) ||
+    _audio_fail "$3" || return 1
+}
+
+audio_json_show() {
+  local label=$1 file=$2 default_json=$3 filter=$4 mutate_jq=${5:-} reason="contain invalid JSON"
+  shift $(( $# >= 5 ? 5 : 4 ))
+  _audio_check_store "$file" "$label" "$label are too large; refusing to overwrite them" || return 1
+  if [[ ! -s $file ]]; then
+    [[ -z $mutate_jq ]] && printf '%s\n' "$default_json" || jq -c "$@" "$mutate_jq" <<<"$default_json"
+  else
+    [[ -n $mutate_jq ]] && filter="$filter | ($mutate_jq)"
+    jq -cs "$@" "$AUDIO_JQ_COMMON
+      if length != 1 or (.[0] | type) != \"object\" then \"\" | halt_error(4)
+      elif (.[0] | has(\"version\") | not)
+           or (.[0].version == 1 and (.[0].version | tojson == \"1\")) then .[0] | ($filter)
+      else \"\" | halt_error(3) end
+    " -- "$file" 2>/dev/null && return 0
+    (( $? == 3 )) && reason="use an unsupported schema version"
+    _audio_fail "$label $reason; refusing to overwrite them"
   fi
-  __audio_value=$(<"$__audio_capture")
-  rm -f -- "$__audio_capture"
-  printf -v "$__audio_destination" '%s' "$__audio_value"
+}
+
+audio_json_write() {
+  local label=$1 file=$2 target
+  shift 2
+  _audio_check_store "$file" "$label" || return 1
+  audio_lock_file target "$file" "$label are busy; try again" || return 1
+  AUDIO_JSON_TEMP=$(mktemp -- "${target%/*}/.${label// /-}.XXXXXX")
+  trap 'rm -f -- "$AUDIO_JSON_TEMP"' EXIT
+  audio_json_show "$label" "$target" "$@" >"$AUDIO_JSON_TEMP" || return 1
+  _audio_check_store "$AUDIO_JSON_TEMP" "$label" "$label exceed the maximum size; refusing to write them" || return 1
+  _audio_check_store "$target" "$label" || return 1
+  chmod 600 -- "$AUDIO_JSON_TEMP"
+  mv -f -- "$AUDIO_JSON_TEMP" "$target"
+  trap - EXIT
 }
