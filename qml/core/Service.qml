@@ -2,24 +2,20 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import Quickshell.Services.Pipewire
+import "."
 import "AudioProtocol.js" as Protocol
 import "Model.js" as Model
 import "ReleasePaths.js" as ReleasePaths
 
-// Exactly one shell-owned client. The two UI surfaces share immutable state
-// and submit commands through this boundary; the backend owns transactions.
+// Shell-owned client; UI surfaces share immutable state and send commands here.
 Item {
   id: root
   property var shell: null
   property var manifest: null
   property string omarchyPath: ""
-  // Tests can inject a backend. Normal launches prepare a matching native
-  // executable before starting the protocol's five-second hello deadline.
   property var backendCommand: []
-  property var backendPreparationCommand: [decodeURIComponent(Qt.resolvedUrl(ReleasePaths.root + "scripts/audio-service").toString().replace(/^file:\/\//, "")), "--prepare"]
-  readonly property bool connected: backend.running
+  property var backendPreparationCommand: [runtime.scriptsDir + "/audio-service", "--prepare"]
   property bool ready: false
-  property string backendVersion: ""
   property var capabilities: []
   property string error: ""
   property var snapshot: ({})
@@ -33,10 +29,23 @@ Item {
   property var recordingRouteLoopbacks: ({})
   property var pcmDevices: []
   property var routes: ({ playback: {}, recording: {}, error: "" })
+  property var platformHints: Model.parsePlatformAudio(platformAudioFile.text())
   readonly property bool busy: snapshot.busy === true
-  readonly property bool transactionBusy: busy
-    && snapshot.operation !== "node.audio" && snapshot.operation !== "node.level"
-  onTransactionBusyChanged: if (!transactionBusy) flushNodeChanges()
+  readonly property bool transactionBusy: busy && snapshot.operation !== "node.audio" && snapshot.operation !== "node.level"
+  readonly property var settings: stores && stores.settings ? stores.settings : ({})
+  readonly property bool settingsLoaded: ready && !!(stores && stores.settings)
+  readonly property bool settingsWritable: ready && !(storeErrors && storeErrors.settings)
+  readonly property bool outputOverdrive: settings.outputOverdrive === true
+  readonly property bool compactDevices: settings.compactDevices === true
+  readonly property bool wheelAdjustsSliders: settings.wheelAdjustsSliders === true
+  readonly property bool captureNotifications: !stores.settings || stores.settings.captureNotifications !== false
+  readonly property var scenes: stores && stores.scenes ? stores.scenes.scenes : []
+  readonly property bool scenesLoaded: ready && !!(stores && stores.scenes)
+  readonly property var pipewireNodes: Pipewire.nodes ? Pipewire.nodes.values : []
+  readonly property var nodeGroups: Model.classifyAudioNodes(pipewireNodes, platformHints, ready ? outputs : null)
+  readonly property var activeRecordingLabels: Model.uniqueRecordingStreamLabels(
+    Model.microphoneRecordingStreams(Model.readyAudioNodes(nodeGroups.recordingStreams)), AudioI18n)
+
   property var client: null
   property bool destroying: false
   property bool faulted: false
@@ -51,159 +60,121 @@ Item {
   property int resetEpoch: 0
   property var quickPanels: []
   property string lastCatalogRevision: ""
-  property string lastStoresJson: ""
-  property string lastStoreErrorsJson: ""
-  property string lastPoliciesJson: ""
-  property string lastRoutesJson: ""
-  property string lastOutputsJson: ""
-
-  // The quick mixer and advanced window share one audio control session.
-  signal quickPanelOpened()
-
-  function registerQuickPanel(panel) {
-    if (!panel) return
-    if (quickPanels.indexOf(panel) === -1) quickPanels.push(panel)
-  }
-  function unregisterQuickPanel(panel) {
-    var index = quickPanels.indexOf(panel)
-    if (index >= 0) quickPanels.splice(index, 1)
-  }
-  function toggleQuickPanel() {
-    var target = null
-    for (var i = 0; i < quickPanels.length; i++) {
-      var panel = quickPanels[i]
-      if (!panel) continue
-      if (panel.opened) { target = panel; break }
-    }
-    if (!target) {
-      for (var j = 0; j < quickPanels.length; j++) {
-        var candidate = quickPanels[j]
-        if (!candidate) continue
-        if (candidate.activeMonitor) { target = candidate; break }
-        if (!target) target = candidate
-      }
-    }
-    if (!target || typeof target.toggleQuickMixer !== "function") return false
-    return target.toggleQuickMixer()
-  }
-
-  // Capture events belong to the shared service, not each monitor's panel.
-  readonly property bool captureNotifications: !stores.settings || stores.settings.captureNotifications !== false
+  property var fieldJsonCache: ({})
+  property var _nodeIndexSnapshot: null
+  property var _nodeIndex: null
   property bool notificationsAvailable: false
+  property bool showingPreparingStatus: false
   property var observedRecordingLabels: []
   property bool recordingObservationReady: false
-  readonly property var candidateRecordingStreams: Model.classifyAudioNodes(
-    Pipewire.nodes ? Pipewire.nodes.values : []).recordingStreams
-  readonly property var recordingStreams: {
-    var list = []
-    for (var i = 0; i < candidateRecordingStreams.length; i++) {
-      try {
-        if (candidateRecordingStreams[i] && candidateRecordingStreams[i].audio)
-          list.push(candidateRecordingStreams[i])
-      } catch (_error) { }
-    }
-    return list
-  }
-  readonly property var activeRecordingLabels: Model.uniqueRecordingStreamLabels(
-    Model.microphoneRecordingStreams(recordingStreams))
+  signal quickPanelOpened()
+
+  onTransactionBusyChanged: if (!transactionBusy) flushNodeChanges()
   onActiveRecordingLabelsChanged: {
-    if (recordingObservationReady) recordingChangeTimer.restart()
+    if (recordingObservationReady) recordingTimer.restart()
     else observedRecordingLabels = Model.listSnapshot(activeRecordingLabels)
   }
 
+  function registerQuickPanel(panel) {
+    if (panel && !quickPanels.includes(panel)) quickPanels.push(panel)
+  }
+  function unregisterQuickPanel(panel) {
+    let i = quickPanels.indexOf(panel)
+    if (i >= 0) quickPanels.splice(i, 1)
+  }
+  function toggleQuickPanel() {
+    let target = quickPanels.find(p => p && p.opened) || quickPanels.find(p => p && p.activeMonitor) || quickPanels.find(Boolean)
+    return !!target && typeof target.toggleQuickMixer === "function" && target.toggleQuickMixer()
+  }
   function observeRecordingApplications() {
-    var current = Model.listSnapshot(activeRecordingLabels)
-    var additions = Model.addedRecordingStreamLabels(observedRecordingLabels, current)
+    let current = Model.listSnapshot(activeRecordingLabels)
+    let additions = Model.addedRecordingStreamLabels(observedRecordingLabels, current)
     observedRecordingLabels = current
     if (!captureNotifications || additions.length === 0 || !notificationsAvailable) return
-
-    function escapeMarkup(text) {
-      var trimmed = Array.from(String(text || "")).slice(0, 120).join("")
-      return trimmed
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-    }
-    var maxShown = 5
-    var safe = []
-    for (var i = 0; i < additions.length && i < maxShown; i++) safe.push(escapeMarkup(additions[i]))
-    var summary = "Microphone access started"
-    var body = additions.length === 1
-      ? safe[0] + " is now using the microphone."
-      : additions.length + " applications started using the microphone: " + safe.join(", ")
-        + (additions.length > maxShown ? " and " + (additions.length - maxShown) + " more" : "")
+    let maxShown = 5
+    let safe = additions.slice(0, maxShown).map(a => Array.from(String(a || "")).slice(0, 120).join("")
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"))
+    let i18n = typeof AudioI18n !== "undefined" ? AudioI18n : null
+    let body = additions.length === 1
+      ? (i18n ? i18n.tf("notification.micAccessSingle", safe[0]) : safe[0] + " is now using the microphone.")
+      : additions.length > maxShown
+        ? (i18n ? i18n.tnf("notification.micAccessMultipleMore", additions.length,
+            i18n.formatNumber(additions.length), safe.join(", "), i18n.formatNumber(additions.length - maxShown))
+          : additions.length + " applications started using the microphone: " + safe.join(", ")
+            + " and " + (additions.length - maxShown) + " more")
+        : (i18n ? i18n.tnf("notification.micAccessMultiple", additions.length,
+            i18n.formatNumber(additions.length), safe.join(", "))
+          : additions.length + " applications started using the microphone: " + safe.join(", "))
     if (body.length > 1024) {
-      var cut = body.slice(0, 1021)
-      var amp = cut.lastIndexOf("&")
+      let cut = body.slice(0, 1021)
+      let amp = cut.lastIndexOf("&")
       if (amp >= 0 && cut.indexOf(";", amp) === -1) cut = cut.slice(0, amp)
       body = cut + "…"
     }
+    let appName = i18n ? i18n.t("app.title", "Advanced Audio Control") : "Advanced Audio Control"
+    let title = i18n ? i18n.t("notification.micAccessTitle", "Microphone access started") : "Microphone access started"
     Quickshell.execDetached([
-      "notify-send",
-      "--app-name", "Advanced Audio Control",
-      "--icon", "audio-input-microphone-symbolic",
-      "--urgency", "normal",
-      "--expire-time", "8000",
-      "--",
-      summary,
-      body
+      "notify-send", "--app-name", appName, "--icon", "audio-input-microphone-symbolic",
+      "--urgency", "normal", "--expire-time", "8000", "--", title, body
     ])
   }
-
   function isNonLevelMutation(method, settings) {
-    if (settings && settings.mutating === false) return false
-    return ["hello", "health", "state.subscribe", "store.read",
-      "diagnostics.refresh", "diagnostics.copy", "node.audio", "node.level"].indexOf(method) === -1
+    return !(settings && settings.mutating === false) && !["hello", "health", "state.subscribe",
+      "store.read", "diagnostics.refresh", "diagnostics.copy", "node.audio", "node.level"].includes(method)
   }
   function request(method, params, callback, settings) {
     if (!client) {
-      if (callback) callback(null, Protocol.failure("not_ready", "Audio service is starting", false))
+      let msg = typeof AudioI18n !== "undefined" ? AudioI18n.t("service.starting", "Audio service is starting") : "Audio service is starting"
+      if (callback) callback(null, Protocol.failure("not_ready", msg, false))
       return ""
     }
-    var transactional = isNonLevelMutation(method, settings)
-    var wrapped = callback
-    var savedPending = null
-    var savedEpoch = nodeChangeEpoch || 0
-    var savedResetEpoch = resetEpoch || 0
-    var completedSynchronously = false
-    var idAssigned = false
-    if (transactional) {
-      // Save queued tails and epoch until client.request confirms dispatch;
-      // if rejected synchronously (not ready / queue full / invalid), restore them intact.
+    let tx = isNonLevelMutation(method, settings)
+    let wrapped = callback
+    let savedPending = null
+    let savedEpoch = nodeChangeEpoch || 0
+    let savedResetEpoch = resetEpoch || 0
+    let syncDone = false
+    let idAssigned = false
+    if (tx) {
       savedPending = pendingNodeChanges
       if (client.hasCapacity()) {
         pendingNodeChanges = ({})
         nodeChangeEpoch = savedEpoch + 1
       }
       activeTransactions = (activeTransactions || 0) + 1
-      wrapped = function(result, failure) {
-        completedSynchronously = true
+      wrapped = (result, failure) => {
+        syncDone = true
         root.activeTransactions = Math.max(0, (root.activeTransactions || 0) - 1)
         try { if (callback) callback(result, failure) }
         finally { if (idAssigned) root.flushNodeChanges() }
       }
     }
-    var id = client.request(method, params || {}, wrapped, settings)
+    let id = client.request(method, params || {}, wrapped, settings)
     idAssigned = true
-    if (transactional && id === "" && savedPending !== null && (resetEpoch || 0) === savedResetEpoch) {
+    if (tx && id === "" && savedPending !== null && (resetEpoch || 0) === savedResetEpoch) {
       pendingNodeChanges = savedPending
       nodeChangeEpoch = savedEpoch
-      if (completedSynchronously) flushNodeChanges()
-    } else if (transactional && completedSynchronously) {
-      flushNodeChanges()
     }
+    if (tx && syncDone) flushNodeChanges()
     return id
+  }
+  function call(owner, method, params, onDone, settings) {
+    return request(method, params, (res, err) => {
+      if (owner && !owner.destroying && onDone) onDone(res, err)
+    }, settings)
   }
   function identityForNode(node) {
     if (!ready || !snapshot.graphReady || !node) return null
-    var id = Model.nodeObjectId(node)
-    var serial = Model.nodeSerial(node)
-    var nodes = snapshot.nodes || []
-    var found = false
-    for (var i = 0; i < nodes.length; i++) {
-      if (String(nodes[i].id) === id && nodes[i].serial === serial) { found = true; break }
+    let id = Model.nodeObjectId(node)
+    let serial = Model.nodeSerial(node)
+    if (!id || !serial) return null
+    if (root._nodeIndexSnapshot !== snapshot || !root._nodeIndex) {
+      let index = Object.create(null)
+      for (let n of (snapshot.nodes || [])) index[n.id + ":" + n.serial] = true
+      root._nodeIndex = index
+      root._nodeIndexSnapshot = snapshot
     }
-    return found ? { generation: snapshot.generation, id: Number(id), serial: serial } : null
+    return root._nodeIndex[id + ":" + serial] ? { generation: snapshot.generation, id: Number(id), serial } : null
   }
   function clearNodeChanges() {
     inFlightNodeChanges = ({})
@@ -212,24 +183,11 @@ Item {
     nodeChangeEpoch = (nodeChangeEpoch || 0) + 1
     resetEpoch = (resetEpoch || 0) + 1
   }
-  function patchesEqual(a, b) {
-    if (!a || !b) return false
-    var keysA = Object.keys(a)
-    var keysB = Object.keys(b)
-    if (keysA.length !== keysB.length) return false
-    for (var i = 0; i < keysA.length; i++) {
-      var key = keysA[i]
-      if (!Model.hasOwn(b, key) || a[key] !== b[key]) return false
-    }
-    return true
-  }
   function flushNodeChanges() {
     if (!client || !client.hasCapacity() || transactionBusy || (activeTransactions || 0) > 0) return
-    var generation = String(snapshot && snapshot.generation || "")
-    var keys = Object.keys(pendingNodeChanges)
-    for (var i = 0; i < keys.length; i++) {
-      var key = keys[i]
-      var entry = pendingNodeChanges[key]
+    let generation = String(snapshot && snapshot.generation || "")
+    for (let key of Object.keys(pendingNodeChanges)) {
+      let entry = pendingNodeChanges[key]
       if (!entry || (generation !== "" && entry.identity.generation !== generation)) {
         delete pendingNodeChanges[key]
         continue
@@ -237,223 +195,189 @@ Item {
       if (Model.hasOwn(inFlightNodeChanges, key)) continue
       if (!client.hasCapacity()) break
       delete pendingNodeChanges[key]
-      inFlightNodeChanges[key] = {
-        identity: entry.identity,
-        patch: entry.patch,
-        retryOnBusy: false,
-        epoch: nodeChangeEpoch || 0
-      }
-      var params = { identity: entry.identity }
-      for (var field in entry.patch)
-        if (Model.hasOwn(entry.patch, field)) params[field] = entry.patch[field]
-      ;(function(nodeKey) {
-        request("node.level", params, function(_result, failure) {
-          var inflight = root.inFlightNodeChanges[nodeKey]
-          delete root.inFlightNodeChanges[nodeKey]
-          if (failure && failure.code === "busy" && inflight && inflight.retryOnBusy
-              && inflight.epoch === (root.nodeChangeEpoch || 0)
-              && !Model.hasOwn(root.pendingNodeChanges, nodeKey)) {
-            // Re-queue a suppressed matching release after a retryable busy conflict,
-            // unless a newer transactional mutation (e.g. scene.apply) invalidated it.
-            root.pendingNodeChanges[nodeKey] = { identity: inflight.identity, patch: inflight.patch }
-          }
-          // A route change can briefly reject a level request while its device
-          // parameters settle. The slider already reads back the observed value;
-          // this retryable conflict is not a panel error.
-          if (failure && failure.code !== "busy") {
-            root.lastLevelError = failure.message
-            root.error = failure.message
-          } else if (!failure && root.lastLevelError && root.error === root.lastLevelError) {
-            root.lastLevelError = ""
-            root.error = ""
-          }
-          root.flushNodeChanges()
-        })
-      })(key)
+      inFlightNodeChanges[key] = { identity: entry.identity, patch: entry.patch, retryOnBusy: false, epoch: nodeChangeEpoch || 0 }
+      request("node.level", Object.assign({ identity: entry.identity }, entry.patch), (_r, failure) => {
+        let inflight = root.inFlightNodeChanges[key]
+        delete root.inFlightNodeChanges[key]
+        if (failure && failure.code === "busy" && inflight && inflight.retryOnBusy
+            && inflight.epoch === (root.nodeChangeEpoch || 0) && !Model.hasOwn(root.pendingNodeChanges, key))
+          root.pendingNodeChanges[key] = { identity: inflight.identity, patch: inflight.patch }
+        if (failure && failure.code !== "busy") root.lastLevelError = root.error = failure.message
+        else if (!failure && root.lastLevelError && root.error === root.lastLevelError) root.lastLevelError = root.error = ""
+        root.flushNodeChanges()
+      })
     }
   }
   function changeNode(node, patch) {
-    var identity = identityForNode(node)
+    let identity = identityForNode(node)
     if (!identity || !patch || typeof patch !== "object") return false
-    var key = identity.generation + ":" + identity.id + ":" + identity.serial
-    var clean = ({})
-    for (var field in patch)
-      if (Model.hasOwn(patch, field)) clean[field] = patch[field]
-    if (Object.keys(clean).length === 0) return false
-    if (!Model.hasOwn(pendingNodeChanges, key)
-        && Model.hasOwn(inFlightNodeChanges, key)
-        && inFlightNodeChanges[key].epoch === (nodeChangeEpoch || 0)
-        && patchesEqual(inFlightNodeChanges[key].patch, clean)) {
-      inFlightNodeChanges[key].retryOnBusy = true
+    let clean = Object.assign({}, patch)
+    let keys = Object.keys(clean)
+    if (!keys.length) return false
+    let key = identity.generation + ":" + identity.id + ":" + identity.serial
+    let inflight = Model.hasOwn(inFlightNodeChanges, key) ? inFlightNodeChanges[key] : null
+    if (!Model.hasOwn(pendingNodeChanges, key) && inflight && inflight.epoch === (nodeChangeEpoch || 0)
+        && Object.keys(inflight.patch).length === keys.length
+        && keys.every(k => Model.hasOwn(inflight.patch, k) && inflight.patch[k] === clean[k])) {
+      inflight.retryOnBusy = true
       return true
     }
-    var merged = ({})
-    if (Model.hasOwn(pendingNodeChanges, key)) {
-      var previous = pendingNodeChanges[key].patch
-      for (var prevKey in previous)
-        if (Model.hasOwn(previous, prevKey)) merged[prevKey] = previous[prevKey]
-    }
-    for (var nextKey in clean)
-      if (Model.hasOwn(clean, nextKey)) merged[nextKey] = clean[nextKey]
-    pendingNodeChanges[key] = { identity: identity, patch: merged }
+    let prev = Model.hasOwn(pendingNodeChanges, key) ? pendingNodeChanges[key].patch : null
+    pendingNodeChanges[key] = { identity, patch: Object.assign({}, prev || {}, clean) }
     flushNodeChanges()
     return true
+  }
+  function syncFields(value, defaults) {
+    for (let name in defaults) {
+      let next = value[name] || defaults[name]
+      let s = JSON.stringify(next)
+      if (s === fieldJsonCache[name]) continue
+      fieldJsonCache[name] = s
+      root[name] = next
+    }
   }
   function scheduleReconnect() {
     if (destroying) return
     consecutiveFailures = Math.min(20, consecutiveFailures + 1)
-    if (!customBackendCommand && backendCommand.length > 0 && consecutiveFailures >= 2) {
-      backendCommand = []
-    }
+    if (!customBackendCommand && backendCommand.length > 0 && consecutiveFailures >= 2) backendCommand = []
     reconnectTimer.interval = consecutiveFailures <= 2 ? 3000
-      : (consecutiveFailures <= 4 ? 5000
-        : Math.min(30000, 5000 * Math.pow(2, consecutiveFailures - 4)))
-    // Defer process changes out of its signal handler to avoid binding loops.
+      : (consecutiveFailures <= 4 ? 5000 : Math.min(30000, 5000 * Math.pow(2, consecutiveFailures - 4)))
     reconnectTimer.restart()
   }
+  function launchBackend() {
+    Qt.callLater(() => { if (!root.destroying) backend.running = true })
+  }
+
   Component.onCompleted: {
     customBackendCommand = backendCommand.length > 0
     client = new Protocol.Client({
       expectedBuildId: ReleasePaths.buildId,
-      deadline: function(value) {
+      deadline: v => {
         deadlineTimer.stop()
-        if (value && !root.destroying) {
-          deadlineTimer.interval = Math.max(1, value - Date.now())
-          deadlineTimer.start()
-        }
+        if (!v || root.destroying) return
+        deadlineTimer.interval = Math.max(1, v - Date.now())
+        deadlineTimer.start()
       },
-      write: function(frame) { backend.write(frame) },
-      ready: function(value, info) {
+      write: frame => backend.write(frame),
+      ready: (value, info) => {
         root.ready = value
-        root.backendVersion = info ? String(info.version || "") : ""
         root.capabilities = info ? info.capabilities : []
         if (value) {
           root.faulted = false
           root.consecutiveFailures = 0
-          root.lastLevelError = ""
-          root.error = ""
-        } else {
-          root.clearNodeChanges()
-        }
+          root.lastLevelError = root.error = ""
+        } else root.clearNodeChanges()
       },
-      capacity: function() { root.flushNodeChanges() },
-      state: function(value) {
-        var nextStores = value.stores || {}
-        var storesJson = JSON.stringify(nextStores)
-        if (storesJson !== root.lastStoresJson) { root.lastStoresJson = storesJson; root.stores = nextStores }
-        var nextStoreErrors = value.storeErrors || {}
-        var storeErrorsJson = JSON.stringify(nextStoreErrors)
-        if (storeErrorsJson !== root.lastStoreErrorsJson) { root.lastStoreErrorsJson = storeErrorsJson; root.storeErrors = nextStoreErrors }
-        var nextPolicies = value.policies || {}
-        var policiesJson = JSON.stringify(nextPolicies)
-        if (policiesJson !== root.lastPoliciesJson) { root.lastPoliciesJson = policiesJson; root.policies = nextPolicies }
-        var nextRoutes = value.routes || {}
-        var routesJson = JSON.stringify(nextRoutes)
-        if (routesJson !== root.lastRoutesJson) { root.lastRoutesJson = routesJson; root.routes = nextRoutes }
-        var nextOutputs = value.outputs || {}
-        var outputsJson = JSON.stringify(nextOutputs)
-        if (outputsJson !== root.lastOutputsJson) { root.lastOutputsJson = outputsJson; root.outputs = nextOutputs }
-        var catalogRev = String(value.catalogRevision || "")
-        if (catalogRev === "" || catalogRev !== root.lastCatalogRevision) {
-          root.lastCatalogRevision = catalogRev
-          if (JSON.stringify(root.profiles) !== JSON.stringify(value.profiles || [])) root.profiles = value.profiles || []
-          if (JSON.stringify(root.ports) !== JSON.stringify(value.ports || [])) root.ports = value.ports || []
-          if (JSON.stringify(root.inputLoopbacks) !== JSON.stringify(value.inputLoopbacks || {}))
-            root.inputLoopbacks = value.inputLoopbacks || {}
-          if (JSON.stringify(root.recordingRouteLoopbacks) !== JSON.stringify(value.recordingRouteLoopbacks || {}))
-            root.recordingRouteLoopbacks = value.recordingRouteLoopbacks || {}
-          if (JSON.stringify(root.pcmDevices) !== JSON.stringify(value.pcmDevices || []))
-            root.pcmDevices = value.pcmDevices || []
+      capacity: () => root.flushNodeChanges(),
+      state: value => {
+        root.syncFields(value, { stores: {}, storeErrors: {}, policies: {}, routes: {}, outputs: {} })
+        let rev = String(value.catalogRevision || "")
+        if (!rev || rev !== root.lastCatalogRevision) {
+          root.lastCatalogRevision = rev
+          root.syncFields(value, { profiles: [], ports: [], inputLoopbacks: {}, recordingRouteLoopbacks: {}, pcmDevices: [] })
         }
         root.snapshot = value
       },
-      fault: function(message) {
+      fault: msg => {
         root.faulted = true
         root.lastLevelError = ""
-        root.error = message
-        if (!root.customBackendCommand && String(message || "").indexOf("do not match") !== -1) {
-          root.backendCommand = []
-        }
-        if (!root.destroying) restartProcessTimer.restart()
+        root.error = msg
+        if (!root.customBackendCommand && String(msg || "").includes("do not match")) root.backendCommand = []
+        Qt.callLater(() => {
+          if (root.destroying) return
+          backend.running = false
+          root.scheduleReconnect()
+        })
       },
-      callbackError: function() { console.warn("Audio command callback failed") }
+      callbackError: () => console.warn("Audio command callback failed")
     })
-    if (backendCommand.length) launchTimer.start()
+    if (backendCommand.length) launchBackend()
     else {
-      root.error = "Preparing audio service…"
+      root.showingPreparingStatus = true
+      root.error = AudioI18n.t("service.preparing", "Preparing audio service…")
       root.preparedPathOutput = ""
       prepareBackend.running = true
     }
   }
   Component.onDestruction: {
     destroying = true
-    reconnectTimer.stop()
-    restartProcessTimer.stop()
-    launchTimer.stop()
-    deadlineTimer.stop()
-    recordingChangeTimer.stop()
-    backend.running = false
-    prepareBackend.running = false
+    for (let t of [reconnectTimer, deadlineTimer, recordingTimer]) t.stop()
+    backend.running = prepareBackend.running = false
     if (client) client.reset(Protocol.failure("disconnected", "Audio plugin closed", false))
   }
-  PwObjectTracker { objects: root.candidateRecordingStreams }
 
-  // Capture notifications are best-effort; probe once so a missing
-  // notify-send never turns into repeated spawn failures.
+  AudioRuntime { id: runtime }
+  FileView {
+    id: platformAudioFile
+    property bool missing: false
+    path: String(Quickshell.env("OMARCHY_PLATFORM_AUDIO_FILE") || "").trim() || "/usr/share/omarchy-platform/audio.json"
+    blockLoading: true
+    watchChanges: true
+    printErrors: false
+    onLoaded: {
+      missing = false
+      root.platformHints = Model.parsePlatformAudio(text())
+    }
+    onLoadFailed: {
+      missing = true
+      root.platformHints = Model.parsePlatformAudio("")
+    }
+    onFileChanged: reload()
+  }
+  PwObjectTracker { objects: root.nodeGroups.recordingStreams }
   Process {
-    id: notificationProbeProc
     running: true
     command: ["/bin/sh", "-c", "command -v notify-send >/dev/null 2>&1"]
-    onExited: function(exitCode) { root.notificationsAvailable = exitCode === 0 }
+    onExited: code => root.notificationsAvailable = code === 0
   }
-
   Timer {
-    interval: 1500
+    id: recordingTimer
+    interval: root.recordingObservationReady ? 150 : 1500
     running: !root.recordingObservationReady
-    repeat: false
     onTriggered: {
-      root.observedRecordingLabels = Model.listSnapshot(root.activeRecordingLabels)
-      root.recordingObservationReady = true
+      if (root.recordingObservationReady) root.observeRecordingApplications()
+      else {
+        root.observedRecordingLabels = Model.listSnapshot(root.activeRecordingLabels)
+        root.recordingObservationReady = true
+      }
     }
   }
-
-  Timer {
-    id: recordingChangeTimer
-    interval: 150
-    repeat: false
-    onTriggered: root.observeRecordingApplications()
-  }
-
   Process {
     id: prepareBackend
     command: root.backendPreparationCommand
     stdout: SplitParser {
       splitMarker: ""
-      onRead: function(chunk) {
+      onRead: chunk => {
         if (root.preparedPathOutput.length < 4096)
           root.preparedPathOutput += String(chunk).slice(0, 4096 - root.preparedPathOutput.length)
       }
     }
     stderr: SplitParser {
       splitMarker: "\n"
-      onRead: function(line) {
-        console.warn("Audio preparation:", String(line).slice(0, 1024))
-        if (String(line).indexOf("Audio backend preparation failed:") === 0)
-          root.error = String(line).slice(0, 1024)
+      onRead: line => {
+        let text = String(line).slice(0, 1024)
+        console.warn("Audio preparation:", text)
+        if (text.startsWith("Audio backend preparation failed:")) {
+          root.showingPreparingStatus = false
+          root.error = text
+        }
       }
     }
-    onExited: function(code, _status) {
+    onExited: code => {
       if (root.destroying) return
-      var path = root.preparedPathOutput.trim()
-      if (code === 0 && path.charAt(0) === "/" && path.indexOf("\n") === -1) {
+      let path = root.preparedPathOutput.trim()
+      if (code === 0 && path.startsWith("/") && !path.includes("\n")) {
         root.backendCommand = [path, "--plugin"]
+        root.showingPreparingStatus = false
         root.error = ""
-        launchTimer.start()
-      } else {
-        if (root.error === "Preparing audio service…")
-          root.error = "Audio service preparation failed; see the plugin README for native build requirements"
-        root.scheduleReconnect()
+        return root.launchBackend()
       }
+      if (root.showingPreparingStatus) {
+        root.showingPreparingStatus = false
+        root.error = AudioI18n.t("service.prepareFailed",
+          "Audio service preparation failed; see the plugin README for native build requirements")
+      }
+      root.scheduleReconnect()
     }
   }
   Process {
@@ -462,41 +386,25 @@ Item {
     stdinEnabled: true
     stdout: SplitParser {
       splitMarker: ""
-      onRead: function(chunk) { if (root.client) root.client.feed(chunk) }
+      onRead: chunk => { if (root.client) root.client.feed(chunk) }
     }
-    // Forward diagnostics without accumulating an unbounded stderr document.
     stderr: SplitParser {
       splitMarker: ""
-      onRead: function(chunk) { console.warn("Audio backend:", String(chunk).slice(0, 1024)) }
+      onRead: chunk => console.warn("Audio backend:", String(chunk).slice(0, 1024))
     }
     onStarted: {
       root.faulted = false
       if (root.client) root.client.open()
     }
-    onExited: function(_code, _status) {
+    onExited: {
       if (root.destroying) return
-      var wasFaulted = root.faulted
+      if (!root.faulted) root.error = AudioI18n.t("service.unavailableBackend",
+        "Audio service is unavailable; check that the plugin release includes its backend")
       root.faulted = false
-      if (!wasFaulted)
-        root.error = "Audio service is unavailable; check that the plugin release includes its backend"
       if (root.client) root.client.reset(Protocol.failure("disconnected", root.error, false))
       root.scheduleReconnect()
     }
     onRunningChanged: if (!running && !root.destroying) root.scheduleReconnect()
-  }
-  Timer {
-    id: launchTimer
-    interval: 1
-    onTriggered: if (!root.destroying) backend.running = true
-  }
-  Timer {
-    id: restartProcessTimer
-    interval: 1
-    onTriggered: {
-      if (root.destroying) return
-      backend.running = false
-      root.scheduleReconnect()
-    }
   }
   Timer {
     id: deadlineTimer
@@ -513,9 +421,8 @@ Item {
     interval: 3000
     onTriggered: {
       if (root.destroying) return
-      if (root.backendCommand.length) {
-        if (!backend.running) backend.running = true
-      } else if (!prepareBackend.running) {
+      if (root.backendCommand.length) backend.running = true
+      else if (!prepareBackend.running) {
         root.preparedPathOutput = ""
         prepareBackend.running = true
       }

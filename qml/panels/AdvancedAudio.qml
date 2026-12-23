@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
 import Quickshell.Services.Pipewire
@@ -12,80 +13,25 @@ import "../core"
 import "../devices"
 import "../diagnostics"
 import "../microphone"
-import "../policy"
 import "../routing"
 import "../scenes"
 
-// Audio configuration belongs in a regular centered window rather than the
-// compact bar popout. The quick panel and Setup > Audio both summon this same
-// surface, while the shell host owns its lifetime like any other panel plugin.
 Item {
   id: root
-
-  AudioRuntime { id: runtime }
-  AudioPolicyController {
-    service: root.service
-    id: policy
-    onSettled: root.clampCursor()
-  }
-  AudioPcmController {
-    id: pcm
-    service: root.service
-    active: window.visible && root.activeTab === 0
-    onDevicesChanged: root.clampCursor()
-  }
-  AudioRulesController {
-    service: root.service
-    id: rulesStore
-    nodes: root.pipewireNodes
-    onRulesChanged: root.clampCursor()
-    onWriteFinished: function(success) {
-      if (!success) {
-        root.pendingRuleAppMessage = ""
-        root.showRoutingStatus(rulesStore.error, true)
-      } else if (root.pendingRuleAppMessage !== "") {
-        var message = root.pendingRuleAppMessage
-        root.pendingRuleAppMessage = ""
-        root.showRoutingStatus(message, false)
-      }
-    }
-  }
-  AudioOutputGroupsController {
-    service: root.service
-    id: outputGroupController
-    onOperationFinished: function(action, _groupId, success, exitCode) {
-      if (success) {
-        if (action === "create") {
-          root.newOutputGroupName = ""
-          root.newOutputGroupMembers = []
-          root.showOutputGroupStatus("Created output group", false)
-        } else if (action === "update") {
-          root.showOutputGroupStatus("Updated output group", false)
-        } else if (action === "delete") {
-          root.showOutputGroupStatus("Deleted output group", false)
-        }
-      } else if (action !== "reconcile") {
-        root.showOutputGroupStatus(outputGroupController.error !== ""
-          ? outputGroupController.error
-          : (exitCode === 3
-            ? "Switch away from the group and make sure every selected output is connected"
-            : "Could not update output group"), true)
-      }
-      root.clampCursor()
-    }
-  }
-  AudioDiagnosticsController {
-    id: diagnostics
-    service: root.service
-    speakerTestPath: runtime.script("audio-speaker-test")
-    recoveryPath: runtime.script("audio-recovery")
-    sessionActive: window.visible && root.activeTab === 5 && !root.recoveryConfirmOpen
-    mutationBlocked: root.graphMutationBusy
-  }
+  readonly property var tabSpecs: [
+    { value: "devices", label: AudioI18n.t("tabs.devices", "Devices"), icon: "󰓃" },
+    { value: "bluetooth", label: AudioI18n.t("tabs.bluetooth", "Bluetooth"), icon: "󰂯" },
+    { value: "policy", label: AudioI18n.t("tabs.policy", "Policy"), icon: "󰒃" },
+    { value: "scenes", label: AudioI18n.t("tabs.scenes", "Scenes"), icon: "󰌨" },
+    { value: "routing", label: AudioI18n.t("tabs.routing", "Routing"), icon: "󰘮" },
+    { value: "diagnostics", label: AudioI18n.t("tabs.diagnostics", "Diagnostics"), icon: "󰒓" }
+  ]
 
   property var shell: null
   property var manifest: null
   property var service: null
+  property var activeRow: null
+  property int activeRowIndex: -1
   property bool closingFromHost: false
   property bool openRequested: false
   property bool quickPanelProxyOpen: false
@@ -93,956 +39,554 @@ Item {
   property bool recoveryConfirmOpen: false
   property bool destroying: false
   property string pendingRuleAppMessage: ""
-  readonly property bool opened: window.visible
-
-  Component.onDestruction: {
-    destroying = true
-    windowRuleProc.running = false
-    sceneStatusTimer.stop()
-    outputGroupStatusTimer.stop()
-    routingStatusTimer.stop()
-  }
-
   property var audioCards: []
   property var audioPorts: []
-  readonly property bool profilesLoaded: !!service && service.ready && service.snapshot.catalogReady === true
-  readonly property bool bluetoothAutoSwitch: policy.settings["bluetooth.autoswitch-to-headset-profile"] === true
-  readonly property bool bluetoothAutoSwitchLoaded: policy.loaded && Model.hasOwn(policy.settings, "bluetooth.autoswitch-to-headset-profile")
-  readonly property string bluetoothProfilePreference: policy.settings["bluetooth.profile-preference"] || "quality"
-  readonly property bool bluetoothProfilePreferenceLoaded: policy.loaded && Model.hasOwn(policy.settings, "bluetooth.profile-preference")
-  readonly property var audioScenes: service && service.stores.scenes ? service.stores.scenes.scenes : []
-  readonly property bool scenesLoaded: !!service && service.ready && !!service.stores.scenes
-  readonly property bool settingsLoaded: !!service && service.ready && !!service.stores.settings
-  onSettingsLoadedChanged: if (settingsLoaded) enforceOutputVolumeLimit()
-  readonly property bool preferencesLoaded: !!service && service.ready && !!service.stores.preferences
-  readonly property var audioRules: rulesStore.rules
   property string newRuleApp: ""
   property string newOutputGroupName: ""
   property var newOutputGroupMembers: []
   property string aliasEditingDevice: ""
-  readonly property bool routingMutation: rulesStore.busy || outputGroupController.busy
-    || diagnosticsMutationBusy
-  readonly property bool diagnosticsMutationBusy: diagnostics.speakerTesting
-    || diagnostics.recovering
-  readonly property bool graphMutationBusy: !service || !service.ready || service.transactionBusy || sceneController.busy
-    || profileSetPending || portSetPending || microphoneTest.busy || policy.busy || pcm.busy
-  readonly property bool sceneMutationBusy: graphMutationBusy
-    || sceneWritePending
-    || diagnosticsMutationBusy
-  property bool sceneWritePending: false
-  property string sceneStatus: ""
-  property bool sceneStatusIsError: false
-  property string outputGroupStatus: ""
-  property bool outputGroupStatusIsError: false
-  property string routingStatus: ""
-  property bool routingStatusIsError: false
+  property var toast: ({ kind: "", text: "", error: false })
   property bool profileSetPending: false
   property string profileSetError: ""
   property string portSetError: ""
   property bool portSetPending: false
   property string settingsSaveError: ""
-  readonly property string settingsFormatError: service && service.storeErrors.settings ? service.storeErrors.settings.message : ""
-  readonly property bool audioControlSettingsWritable: !!service && service.ready && !service.storeErrors.settings
   property bool audioControlWritePending: false
-  readonly property var policySettings: policy.settings
-  readonly property bool policySettingsLoaded: policy.loaded
-  readonly property string pendingPolicyKey: policy.pendingKey
-  readonly property string policyError: policy.error
-  readonly property string error: {
-    if (!service || !service.ready) {
-      return service && service.error ? String(service.error) : "Audio service is unavailable"
-    }
-    var serviceError = service.error ? String(service.error) : ""
-    var automationError = service.snapshot && service.snapshot.automationError
-      ? String(service.snapshot.automationError) : ""
-    var storeErr = ""
-    if (service.storeErrors) {
-      var storeKeys = activeTab === 3 ? ["scenes", "preferences", "settings"]
-        : (activeTab === 4 ? ["rules", "preferences", "settings"]
-          : ["settings", "preferences", "rules", "scenes"])
-      for (var s = 0; s < storeKeys.length; s++) {
-        var entry = service.storeErrors[storeKeys[s]]
-        if (entry && entry.message) { storeErr = String(entry.message); break }
-      }
-    }
-    var errors = activeTab === 0
-      ? [serviceError, profileSetError, portSetError, settingsSaveError, storeErr]
-      : (activeTab === 1
-        ? [serviceError, profileSetError, policyError, storeErr]
-        : (activeTab === 2
-          ? [serviceError, settingsSaveError, policyError, storeErr]
-          : (activeTab === 4
-            ? [serviceError, automationError, storeErr]
-            : [serviceError, storeErr, automationError])))
-    for (var i = 0; i < errors.length; i++) if (errors[i] !== "") return errors[i]
-    return ""
-  }
-  // 0 = devices, 1 = Bluetooth, 2 = policy, 3 = scenes, 4 = routing,
-  // 5 = diagnostics
   property int activeTab: 0
-  // Defer list delegates until their tab is first used, then retain them so
-  // returning to a tab preserves its controls and any in-progress interaction.
   property int visitedTabs: 1
-  onActiveTabChanged: visitedTabs |= (1 << activeTab)
   property bool cursorActive: false
-  property int selectedIndex: 0
   property int routingControl: 0
   property int profileMenuCount: 0
-  readonly property bool profileMenuOpen: profileMenuCount > 0
-  readonly property var audioPreferences: service && service.stores.preferences ? service.stores.preferences : Model.parseAudioPreferences("")
+  property bool keyboardScrolling: false
+  signal closeAllMenus()
 
-  readonly property bool outputOverdrive: !!service && !!service.stores.settings && service.stores.settings.outputOverdrive === true
-  readonly property bool captureNotifications: !service || !service.stores.settings || service.stores.settings.captureNotifications !== false
-  readonly property bool compactDevices: !!service && !!service.stores.settings && service.stores.settings.compactDevices === true
-  readonly property bool wheelAdjustsSliders: !!service && !!service.stores.settings && service.stores.settings.wheelAdjustsSliders === true
+  readonly property alias rulesStore: rulesStore
+  readonly property bool serviceReady: !!service && service.ready
+  readonly property bool opened: window.visible
+  readonly property bool sceneWritePending: sceneController.writing
+  readonly property bool sceneStatusIsError: toast.kind === "scene" && toast.error
+  readonly property bool profilesLoaded: serviceReady && service.snapshot.catalogReady === true
+  readonly property bool bluetoothAutoSwitch: policy.settings["bluetooth.autoswitch-to-headset-profile"] === true
+  readonly property string bluetoothProfilePreference: policy.settings["bluetooth.profile-preference"] || "quality"
+  readonly property var audioScenes: service ? service.scenes : []
+  readonly property bool outputOverdrive: !!service && service.outputOverdrive
+  readonly property bool wheelAdjustsSliders: !!service && service.wheelAdjustsSliders
+  readonly property bool canWriteSettings: !!service && service.settingsWritable && !audioControlWritePending
+  readonly property var managedDevices: rulesStore.managedDevices
+  readonly property var pipewireNodes: service ? service.pipewireNodes : (Pipewire.nodes ? Pipewire.nodes.values : [])
+  readonly property var svcOutputs: serviceReady ? service.outputs : null
+  readonly property var outputDevice: Model.outputVolumeNode(
+    pipewireNodes, Model.outputDefaultNode(pipewireNodes, Pipewire.defaultAudioSink, svcOutputs), svcOutputs)
+  readonly property var inputDevice: {
+    let raw = Pipewire.defaultAudioSource
+    return Model.usableInputNode(raw, serviceReady ? service.inputLoopbacks : null, svcOutputs) && mutableAudioNode(raw) ? raw : null
+  }
+  readonly property var outputBal: balanceFor(outputDevice)
+  readonly property var inputBal: balanceFor(inputDevice)
+  readonly property bool diagActive: diagnostics.speakerTesting || diagnostics.recovering
+  readonly property bool coreBusy: sceneController.busy || profileSetPending || portSetPending || microphoneTest.busy
+  readonly property bool routingMutation: rulesStore.busy || diagActive
+  readonly property bool graphMutationBusy: !serviceReady || service.transactionBusy || coreBusy || policy.busy || pcm.busy
+  readonly property bool audioMutationBusy: graphMutationBusy || diagActive
+  readonly property bool sceneMutationBusy: audioMutationBusy || sceneWritePending
+  readonly property bool policyMutationBlocked: coreBusy || diagActive
+  readonly property bool hasPolicyToggles: policy.availableCore.length + policy.availableExperimental.length > 0
+  readonly property var _limitDeps: [audioMutationBusy, outputOverdrive, outputDevice]
+  readonly property color fg: Commons.Color.foreground
+  readonly property color urg: Commons.Color.urgent
+  readonly property var diagSnap: diagnostics.snapshot
+  readonly property var diagCaps: diagSnap.capabilities
+  readonly property var diagDefaultOut: (diagSnap.devices || []).find(d => d.direction === "output" && d.default) || null
+  readonly property color diagHealthColor: !diagnostics.snapshotValid || diagSnap.healthy ? fg : urg
+  readonly property var diagActions: diagActionItems()
 
-  readonly property color foreground: Commons.Color.foreground
-  readonly property color background: Commons.Color.background
-  readonly property color urgent: Commons.Color.urgent
-  readonly property string fontFamily: Style.font.family
-  readonly property var captureNotificationDefinition: ({
-    key: "captureNotifications",
-    label: "Capture-start notifications",
-    description: "Notify when a new application begins using the microphone. Respects Do Not Disturb and ignores existing captures at shell startup."
-  })
-  readonly property var compactDevicesDefinition: ({
-    key: "compactDevices",
-    label: "Compact device lists",
-    description: "Show only the current output and microphone in the quick mixer; select one to choose another device."
-  })
-  readonly property var wheelAdjustsSlidersDefinition: ({
-    key: "wheelAdjustsSliders",
-    label: "Adjust sliders with the scroll wheel",
-    description: "Turn this off to scroll the mixer when the pointer is over a slider."
-  })
-  readonly property var availablePolicyCore: policy.availableCore
-  readonly property var availablePolicyVolumes: policy.availableVolumes
-  readonly property var availablePolicyExperimental: policy.availableExperimental
-  readonly property var bluetoothCards: Model.audioCardsByBluetooth(audioCards, true)
-  readonly property var deviceCards: Model.audioCardsByBluetooth(audioCards, false)
-  readonly property var pipewireNodes: Pipewire.nodes ? Pipewire.nodes.values : []
-  readonly property var outputState: service && service.ready ? service.outputs : null
-  readonly property var defaultOutputDevice: Model.outputDefaultNode(pipewireNodes, Pipewire.defaultAudioSink, outputState)
-  readonly property var outputDevice: Model.outputVolumeNode(pipewireNodes, defaultOutputDevice, outputState)
-
-  readonly property var rawInputDevice: Pipewire.defaultAudioSource
-  readonly property var inputLoopbacks: service && service.ready ? service.inputLoopbacks : null
-  readonly property var inputDevice: Model.usableInputNode(rawInputDevice, inputLoopbacks)
-    && mutableAudioNode(rawInputDevice) ? rawInputDevice : null
-  readonly property bool inputDeviceMuted: audioNodeMuted(inputDevice, true)
-  readonly property bool outputBalanceAvailable: balanceAvailable(outputDevice)
-  readonly property bool inputBalanceAvailable: balanceAvailable(inputDevice)
-  readonly property int audioPortStartIndex: 1
-  readonly property int deviceProfileStartIndex: audioPortStartIndex + audioPorts.length
-  readonly property int compactDevicesIndex: deviceProfileStartIndex + deviceCards.length
-  readonly property int wheelAdjustsSlidersIndex: compactDevicesIndex + 1
-  readonly property int balanceStartIndex: wheelAdjustsSlidersIndex + 1
-  readonly property int outputBalanceIndex: outputBalanceAvailable ? balanceStartIndex : -1
-  readonly property int inputBalanceIndex: inputBalanceAvailable
-    ? balanceStartIndex + (outputBalanceAvailable ? 1 : 0) : -1
-  readonly property int deviceItemCount: balanceStartIndex
-    + (outputBalanceAvailable ? 1 : 0) + (inputBalanceAvailable ? 1 : 0)
-  readonly property int microphoneTestIndex: inputDevice ? deviceItemCount : -1
-  readonly property int pcmStartIndex: deviceItemCount + (inputDevice ? 1 : 0)
-  readonly property int policyExperimentalStartIndex: availablePolicyCore.length
-  readonly property int captureNotificationIndex: policyExperimentalStartIndex
-    + availablePolicyExperimental.length
-  readonly property int policyVolumeStartIndex: captureNotificationIndex + 1
-  readonly property int wireplumberPolicyItemCount: availablePolicyCore.length
-    + availablePolicyExperimental.length + availablePolicyVolumes.length
-  readonly property int policyItemCount: policyVolumeStartIndex + availablePolicyVolumes.length
-  readonly property int outputGroupCreateIndex: 0
-  readonly property int outputGroupStartIndex: 1
-  readonly property int newRuleAppIndex: outputGroupStartIndex + audioRules.outputGroups.length
-  readonly property int newRuleDeviceIndex: newRuleAppIndex + 1
-  readonly property int routingRuleStartIndex: newRuleDeviceIndex + 1
-  readonly property int managedDeviceStartIndex: routingRuleStartIndex + audioRules.appRules.length
-  readonly property int itemCount: activeTab === 5
-    ? diagnosticsView.itemCount
-    : (activeTab === 4
-      ? managedDeviceStartIndex + managedDevices.length
-      : (activeTab === 3
-        ? 1 + audioScenes.length
-        : (activeTab === 0
-          ? pcmStartIndex + pcm.devices.length
-          : (activeTab === 1 ? 2 + bluetoothCards.length : policyItemCount))))
-  readonly property bool audioMutationBusy: graphMutationBusy || diagnosticsMutationBusy
-  onAudioMutationBusyChanged: if (!audioMutationBusy) enforceOutputVolumeLimit()
-  onOutputOverdriveChanged: enforceOutputVolumeLimit()
-  readonly property bool policyMutationBlocked: sceneController.busy
-    || profileSetPending || portSetPending || microphoneTest.busy
-    || diagnosticsMutationBusy
-  readonly property color hoverFill: Style.hoverFillFor(foreground, Commons.Color.accent)
-  onOutputDeviceChanged: enforceOutputVolumeLimit()
-
-  function pluginId() {
-    var id = manifest && typeof manifest.id === "string" ? String(manifest.id) : ""
-    return id !== "" ? id : "ssupt.audio-control"
+  readonly property string error: {
+    if (!serviceReady) return service && service.error ? String(service.error) : AudioI18n.t("service.unavailable", "Audio service is unavailable")
+    let svc = String(service.error || "")
+    let autoErr = String(service.snapshot && service.snapshot.automationError || "")
+    let keys = activeTab === 3 ? ["scenes", "preferences", "settings"]
+      : activeTab === 4 ? ["rules", "preferences", "settings"] : ["settings", "preferences", "rules", "scenes"]
+    let storeErr = keys.map(k => service.storeErrors && service.storeErrors[k] && service.storeErrors[k].message || "").find(Boolean) || ""
+    return ([
+      [svc, profileSetError, portSetError, settingsSaveError, storeErr],
+      [svc, profileSetError, policy.error, storeErr],
+      [svc, settingsSaveError, policy.error, storeErr],
+      [svc, storeErr, autoErr], [svc, autoErr, storeErr], [svc, storeErr, autoErr]
+    ][activeTab] || []).find(Boolean) || ""
   }
 
+  onActiveTabChanged: visitedTabs |= (1 << activeTab)
+  onActiveRowChanged: if (activeRow) activeRowIndex = visibleRows().indexOf(activeRow)
+  on_LimitDepsChanged: enforceOutputVolumeLimit()
+  onServiceChanged: refreshDeviceCatalog()
+  onProfileMenuCountChanged: if (profileMenuCount === 0) Qt.callLater(refreshDeviceCatalog)
+  onAliasEditingDeviceChanged: if (!aliasEditingDevice && window.visible) focusCatcher()
+  onManagedDevicesChanged: if (aliasEditingDevice && !managedDevices.some(d => d.name === aliasEditingDevice)) aliasEditingDevice = ""
+  Component.onDestruction: {
+    destroying = true
+    windowRuleProc.running = false
+    statusTimer.stop()
+  }
+
+  function focusCatcher() { Qt.callLater(() => { if (window.visible) keyCatcher.forceActiveFocus() }) }
+  function pluginId() { return manifest && typeof manifest.id === "string" && manifest.id ? manifest.id : "ssupt.audio-control" }
+  function balanceFor(dev) {
+    return mutableAudioNode(dev)
+      ? Model.nodeStereoBalance(dev, PwAudioChannel.FrontLeft, PwAudioChannel.FrontRight, root.svcOutputs)
+      : ({ available: false, value: 0 })
+  }
+  function canSetPolicy(key) { return policy.loaded && !policy.busy && !policyMutationBlocked && (!key || Model.hasOwn(policy.settings, key)) }
   function toggleQuickPanel() {
-    var hostBar = shell ? shell.bar : null
-    if (hostBar && typeof hostBar.isBarWidgetOpen === "function"
-        && typeof hostBar.summonBarWidget === "function"
-        && typeof hostBar.hideBarWidget === "function") {
-      var id = pluginId()
-      var wasOpen = hostBar.isBarWidgetOpen(id) === true
-      var changed = wasOpen ? hostBar.hideBarWidget(id) : hostBar.summonBarWidget(id)
-      if (changed !== true) return false
-      quickPanelProxyOpen = !wasOpen
+    let hb = shell ? shell.bar : null
+    if (hb && hb.isBarWidgetOpen && hb.summonBarWidget && hb.hideBarWidget) {
+      let id = pluginId()
+      let open = hb.isBarWidgetOpen(id) === true
+      if ((open ? hb.hideBarWidget(id) : hb.summonBarWidget(id)) !== true) return false
+      quickPanelProxyOpen = !open
       return true
     }
-    if (service && typeof service.toggleQuickPanel === "function" && service.toggleQuickPanel()) {
-      Qt.callLater(function() {
-        if (!root.openRequested && root.shell && typeof root.shell.hide === "function")
-          root.shell.hide(root.pluginId())
-      })
-      return true
-    }
-    return false
+    if (!service || !service.toggleQuickPanel || !service.toggleQuickPanel()) return false
+    Qt.callLater(() => { if (!root.openRequested && root.shell && root.shell.hide) root.shell.hide(root.pluginId()) })
+    return true
   }
-
   function open(payloadJson) {
-    var request = Model.parseAudioOpenRequest(payloadJson)
-    if (!request.advanced && toggleQuickPanel()) return
-
-    quickPanelProxyOpen = false
-    activeTab = request.tab
+    let req = Model.parseAudioOpenRequest(payloadJson)
+    if (!req.advanced && toggleQuickPanel()) return
+    activeTab = req.tab
     openRequested = true
-    closingFromHost = false
-    cursorActive = false
-    selectedIndex = 0
-    clearErrors()
-    recoveryConfirmOpen = false
+    quickPanelProxyOpen = closingFromHost = cursorActive = recoveryConfirmOpen = false
+    clearCursor()
+    profileSetError = portSetError = settingsSaveError = rulesStore.groupError = rulesStore.error = policy.error = aliasEditingDevice = ""
+    toast = ({ kind: "", text: "", error: false })
     microphoneTest.discard()
-    cancelAliasEdit()
     if (windowRuleReady) showOnCurrentWorkspace()
     else if (!windowRuleProc.running) windowRuleProc.running = true
   }
-
-  function clearErrors() {
-    profileSetError = ""
-    portSetError = ""
-    settingsSaveError = ""
-    sceneStatus = ""
-    outputGroupStatus = ""
-    routingStatus = ""
-    outputGroupController.error = ""
-    rulesStore.error = ""
-    policy.clearError()
-  }
-
   function showOnCurrentWorkspace() {
     if (!openRequested) return
     window.visible = true
-    Quickshell.execDetached(runtime.scriptCommand("place-advanced-window"))
-    Qt.callLater(function() {
-      if (!window.visible) return
-      keyCatcher.forceActiveFocus()
-    })
+    Quickshell.execDetached(["/bin/bash", runtime.scriptsDir + "/place-advanced-window"])
+    focusCatcher()
   }
-
-  function close() {
-    if (quickPanelProxyOpen) {
-      var hostBar = shell ? shell.bar : null
-      if (hostBar && typeof hostBar.hideBarWidget === "function")
-        hostBar.hideBarWidget(pluginId())
-      quickPanelProxyOpen = false
-    }
-    openRequested = false
-    closingFromHost = true
-    closeProfileMenus()
+  function resetWindowState() {
+    openRequested = recoveryConfirmOpen = false
     profileMenuCount = 0
-    recoveryConfirmOpen = false
+    closeAllMenus()
     microphoneTest.discard()
+  }
+  function close() {
+    if (quickPanelProxyOpen && shell && shell.bar && shell.bar.hideBarWidget) shell.bar.hideBarWidget(pluginId())
+    quickPanelProxyOpen = false
+    resetWindowState()
+    closingFromHost = true
     window.visible = false
     closingFromHost = false
   }
-
-  function requestClose() {
-    openRequested = false
-    closeProfileMenus()
-    profileMenuCount = 0
-    recoveryConfirmOpen = false
-    microphoneTest.discard()
-    if (shell && typeof shell.hide === "function") shell.hide("ssupt.audio-control")
-    else window.visible = false
-  }
-
-  function mutableAudioNode(node) {
-    try {
-      if (!node || node.ready !== true || !node.audio
-          || pipewireNodes.length > 4096) return false
-      var objectId = Model.nodeObjectId(node)
-      if (objectId === "") return false
-      var match = null
-      for (var i = 0; i < pipewireNodes.length; i++) {
-        var candidate = pipewireNodes[i]
-        if (!candidate || Model.nodeObjectId(candidate) !== objectId) continue
-        if (match) return false
-        match = candidate
-      }
-      return match === node
-    } catch (_error) {
-      return false
-    }
-  }
-
-  function audioNodeMuted(node, fallback) {
-    if (!mutableAudioNode(node)) return fallback === true
-    try { return node.audio.muted === true } catch (_error) { return fallback === true }
-  }
-
+  function mutableAudioNode(node) { return Model.isMutableAudioNode(pipewireNodes, node, root.svcOutputs) }
   function setOutputGroupMemberVolume(node, value) {
-    if (audioMutationBusy || routingMutation || !mutableAudioNode(node)) return false
-    var requested = Number(value)
-    var maximum = outputOverdrive ? 1.5 : 1.0
-    if (!isFinite(requested)) return false
-    try {
-      return !!service && service.changeNode(node, { volume: Math.max(0, Math.min(maximum, requested)) })
-    } catch (_error) {
-      return false
-    }
+    let req = Number(value)
+    if (audioMutationBusy || routingMutation || !mutableAudioNode(node) || !isFinite(req)) return false
+    try { return !!service && service.changeNode(node, { volume: Math.max(0, Math.min(outputOverdrive ? 1.5 : 1, req)) }) }
+    catch (_e) { return false }
   }
-
   function enforceOutputVolumeLimit() {
-    if (!settingsLoaded || (service && service.storeErrors && service.storeErrors.settings))
-      return
-    if (outputOverdrive || audioMutationBusy || !mutableAudioNode(outputDevice)) return
-    try {
-      var volume = Number(outputDevice.audio.volume)
-      if (isFinite(volume) && volume > 1) service.changeNode(outputDevice, { volume: 1 })
-    } catch (_error) { }
+    if (service && service.settingsLoaded && service.settingsWritable && !outputOverdrive && !audioMutationBusy
+        && mutableAudioNode(outputDevice) && Model.readNodeVolume(outputDevice) > 1)
+      service.changeNode(outputDevice, { volume: 1 })
   }
-
   function refreshDeviceCatalog() {
-    if (profileMenuOpen) return
+    if (profileMenuCount > 0) return
     audioCards = service ? service.profiles : []
     audioPorts = service ? service.ports : []
-    clampCursor()
   }
-  onServiceChanged: refreshDeviceCatalog()
-  onProfileMenuOpenChanged: if (!profileMenuOpen) Qt.callLater(refreshDeviceCatalog)
-  Connections {
-    target: root.service
-    function onProfilesChanged() { root.refreshDeviceCatalog() }
-    function onPortsChanged() { root.refreshDeviceCatalog() }
-    function onQuickPanelOpened() {
-      // A quick-panel summon can arrive through this window's proxy. Close
-      // only the advanced surface, without toggling the newly opened mixer.
-      root.quickPanelProxyOpen = false
-      root.close()
-    }
-  }
-
-  function policyToggleAtCursor() {
-    if (activeTab !== 2) return null
-    if (selectedIndex < availablePolicyCore.length)
-      return availablePolicyCore[selectedIndex]
-    if (selectedIndex >= policyExperimentalStartIndex) {
-      var experimentalIndex = selectedIndex - policyExperimentalStartIndex
-      if (experimentalIndex < availablePolicyExperimental.length)
-        return availablePolicyExperimental[experimentalIndex]
-    }
-    return null
-  }
-
-  function adjustPolicyVolumeAtCursor(delta) {
-    if (activeTab !== 2 || policyMutationBlocked) return false
-    var index = selectedIndex - policyVolumeStartIndex
-    if (index < 0 || index >= availablePolicyVolumes.length) return false
-    var definition = availablePolicyVolumes[index]
-    setPolicySetting(definition.key,
-      Number(Model.mapValue(policySettings, definition.key, 0)) + delta * 0.05)
-    return true
-  }
-
-  function setPolicySetting(key, value) {
-    if (policyMutationBlocked) return
-    policy.setSetting(key, value)
-  }
-
-  function setOutputOverdrive(enabled) {
-    if (audioMutationBusy) return
-    setAudioControlSetting("outputOverdrive", enabled)
-  }
-
-  function setCaptureNotifications(enabled) {
-    setAudioControlSetting("captureNotifications", enabled)
-  }
-
-  function setCompactDevices(enabled) {
-    setAudioControlSetting("compactDevices", enabled)
-  }
-
+  function setPolicySetting(key, value) { if (!policyMutationBlocked) policy.setSetting(key, value) }
+  function setOutputOverdrive(enabled) { if (!audioMutationBusy) setAudioControlSetting("outputOverdrive", enabled) }
+  function setBluetoothAutoSwitch(enabled) { setPolicySetting("bluetooth.autoswitch-to-headset-profile", enabled) }
+  function setBluetoothProfilePreference(value) { setPolicySetting("bluetooth.profile-preference", value) }
   function setAudioControlSetting(key, value) {
-    if (!audioControlSettingsWritable || audioControlWritePending
-        || (key !== "outputOverdrive" && key !== "captureNotifications"
-          && key !== "compactDevices" && key !== "wheelAdjustsSliders")) return
-    if (!service || !service.ready) return
+    if (!canWriteSettings || !serviceReady
+        || !["outputOverdrive", "captureNotifications", "compactDevices", "wheelAdjustsSliders"].includes(key)) return
     audioControlWritePending = true
     settingsSaveError = ""
-    service.request("settings.set", { key: key, value: value }, function(_result, failure) {
-      if (root.destroying) return
+    service.call(root, "settings.set", { key, value }, (_r, err) => {
       root.audioControlWritePending = false
-      root.settingsSaveError = failure ? failure.message : ""
+      root.settingsSaveError = err ? err.message : ""
     })
   }
-
-  function profileOptions(card) {
-    return Model.audioProfileOptions(card)
-  }
-
-  function selectedAudioProfile(card) {
-    if (!card) return ""
-    // Another panel may change a Bluetooth codec without updating this
-    // plugin's saved preference. The dropdown must report the live profile.
-    return String(card.activeProfile || "off")
-  }
-
-  function nodeLabel(node) {
-    var name = Model.nodeName(node)
-    var alias = name !== "" ? rulesStore.aliasFor(name) : ""
-    if (alias !== "") return alias
-    return Model.nodeLabel(node)
-  }
-
-  function stereoIndices(node) {
-    try {
-      if (!mutableAudioNode(node) || !node.audio.channels || !node.audio.volumes)
-        return { left: -1, right: -1 }
-      var channels = node.audio.channels
-      var left = -1
-      var right = -1
-      for (var i = 0; i < channels.length && i < 64; i++) {
-        if (channels[i] === PwAudioChannel.FrontLeft) left = i
-        else if (channels[i] === PwAudioChannel.FrontRight) right = i
-      }
-      if ((left < 0 || right < 0) && node.audio.volumes.length === 2)
-        return { left: 0, right: 1 }
-      return { left: left, right: right }
-    } catch (_error) {
-      return { left: -1, right: -1 }
-    }
-  }
-
-  function balanceAvailable(node) {
-    var indices = stereoIndices(node)
-    return indices.left >= 0 && indices.right >= 0
-  }
-
-  function balanceFor(node) {
-    try {
-      if (!mutableAudioNode(node)) return 0
-      var indices = stereoIndices(node)
-      if (indices.left < 0 || indices.right < 0) return 0
-      return Model.balanceValue(node.audio.volumes[indices.left], node.audio.volumes[indices.right])
-    } catch (_error) {
-      return 0
-    }
-  }
-
   function setBalance(node, value) {
-    if (audioMutationBusy || !mutableAudioNode(node)) return false
-    var indices = stereoIndices(node)
-    if (indices.left < 0 || indices.right < 0) return false
-    try {
-      return !!service && service.changeNode(node, { balance: value })
-    } catch (_error) {
-      return false
+    if (audioMutationBusy || !(node === outputDevice ? outputBal.available : inputBal.available)) return false
+    try { return !!service && service.changeNode(node, { balance: value }) } catch (_e) { return false }
+  }
+  function visibleRows() {
+    let out = []
+    let walk = item => {
+      if (!item || !item.visible) return
+      if (item.isAudioRow) return out.push(item)
+      for (let c of (item.children || [])) walk(c)
     }
+    walk(content.children[activeTab])
+    return out
   }
-
-  function adjustBalanceAtCursor(delta) {
-    if (audioMutationBusy) return false
-    var node = selectedIndex === outputBalanceIndex ? outputDevice
-      : (selectedIndex === inputBalanceIndex ? inputDevice : null)
-    if (!node) return false
-    return setBalance(node, Math.max(-1, Math.min(1, balanceFor(node) + delta * 0.1)))
-  }
-
-  function clampCursor() {
-    selectedIndex = Math.max(0, Math.min(Math.max(0, itemCount - 1), selectedIndex))
-    routingControl = Math.min(routingControl, routingControlCount(selectedIndex) - 1)
-  }
-  onItemCountChanged: clampCursor()
-
-  function routingControlCount(index) {
-    if (activeTab !== 4) return 1
-    if (index >= outputGroupStartIndex && index < newRuleAppIndex) {
-      var group = audioRules.outputGroups[index - outputGroupStartIndex]
-      return 2 + (group && group.members ? group.members.length : 0)
-    }
-    if (index >= routingRuleStartIndex && index < managedDeviceStartIndex) return 2
-    if (index >= managedDeviceStartIndex) return 3
-    return 1
-  }
-
-  function routingCursorTarget() {
-    if (activeTab !== 4) return null
-    var row = null
-    if (selectedIndex >= outputGroupStartIndex && selectedIndex < newRuleAppIndex)
-      row = outputGroupRepeater.itemAt(selectedIndex - outputGroupStartIndex)
-    else if (selectedIndex >= routingRuleStartIndex && selectedIndex < managedDeviceStartIndex)
-      row = routingRuleRepeater.itemAt(selectedIndex - routingRuleStartIndex)
-    else if (selectedIndex >= managedDeviceStartIndex)
-      row = managedDeviceRepeater.itemAt(selectedIndex - managedDeviceStartIndex)
-    return row && typeof row.keyboardTarget === "function"
-      ? row.keyboardTarget(routingControl) : row
-  }
-
-  function moveCursor(delta) {
-    if (itemCount === 0) return
-    if (activeTab === 4 && delta > 0 && routingControl + 1 < routingControlCount(selectedIndex))
-      routingControl++
-    else if (activeTab === 4 && delta < 0 && routingControl > 0)
-      routingControl--
-    else {
-      var next = Math.max(0, Math.min(itemCount - 1, selectedIndex + delta))
-      if (next === selectedIndex) return
-      selectedIndex = next
-      routingControl = delta < 0 ? routingControlCount(next) - 1 : 0
-    }
-    if (activeTab === 4) Qt.callLater(function() { root.ensureCursorVisible(root.routingCursorTarget()) })
-  }
-
-  function adjustRoutingLevelAtCursor(direction) {
-    if (activeTab !== 4 || selectedIndex < outputGroupStartIndex
-        || selectedIndex >= newRuleAppIndex) return false
-    var group = outputGroupRepeater.itemAt(selectedIndex - outputGroupStartIndex)
-    if (!group || routingControl < 1 || routingControl > group.memberLevels.length) return false
-    group.adjustMember(routingControl, direction)
-    return true
-  }
-
-  function closeProfileMenus() {
-    if (bluetoothPreferenceRow) bluetoothPreferenceRow.closePreferenceMenu()
-    if (newAppDropdown) newAppDropdown.close()
-    if (newDeviceDropdown) newDeviceDropdown.close()
-    if (outputGroupCreateRow) outputGroupCreateRow.closeMemberMenu()
-    var repeaters = [deviceProfileRepeater, bluetoothProfileRepeater,
-      audioPortRepeater, outputGroupRepeater, routingRuleRepeater, pcmRepeater]
-    for (var r = 0; r < repeaters.length; r++) {
-      var repeater = repeaters[r]
-      if (!repeater) continue
-      for (var i = 0; i < repeater.count; i++) {
-        var row = repeater.itemAt(i)
-        if (!row) continue
-        if (typeof row.closeProfileMenu === "function") row.closeProfileMenu()
-        if (typeof row.closePortMenu === "function") row.closePortMenu()
-        if (typeof row.closeTargetMenu === "function") row.closeTargetMenu()
-        if (typeof row.closeMemberMenu === "function") row.closeMemberMenu()
-      }
-    }
-  }
-
-  function updateProfileMenu(open) {
-    profileMenuCount = Math.max(0, profileMenuCount + (open ? 1 : -1))
-  }
-
-  function selectTab(index) {
-    var next = Math.max(0, Math.min(5, index))
-    if (next === activeTab) return
-    closeProfileMenus()
-    cancelAliasEdit()
-    activeTab = next
-    selectedIndex = 0
+  function clearCursor() {
+    activeRow = null
+    activeRowIndex = -1
     routingControl = 0
-    clampCursor()
-    var flick = scrollArea ? scrollArea.contentItem : null
-    if (flick && flick.contentY !== undefined) flick.contentY = 0
   }
-
-  function switchTab(direction) {
-    selectTab((activeTab + (direction < 0 ? -1 : 1) + 6) % 6)
+  function handleActiveRowDestroyed(row) {
+    if (activeRow !== row) return
+    activeRow = null
+    if (destroying || !cursorActive) return
+    let tab = activeTab
+    let savedIdx = activeRowIndex
+    let savedCtrl = routingControl
+    Qt.callLater(() => {
+      if (destroying || !cursorActive || activeTab !== tab || activeRow) return
+      let rows = visibleRows()
+      if (!rows.length) return clearCursor()
+      activeRow = rows[Math.max(0, Math.min(savedIdx < 0 ? 0 : savedIdx, rows.length - 1))]
+      routingControl = Math.max(0, Math.min(savedCtrl, (activeRow.subControlCount || 1) - 1))
+    })
   }
-
-  function setCursor(index) {
-    // Scrolling under a stationary pointer must not steal keyboard selection.
+  function focusRow(row) {
     if (keyboardScrolling) return
-    keyboardScrolling = false
     cursorActive = true
-    selectedIndex = index
+    activeRow = row
     routingControl = 0
   }
-
-  function activateCursor() {
-    if (!cursorActive || itemCount === 0) return
-    if (activeTab === 5) {
-      diagnosticsView.activate(selectedIndex)
-      return
+  function moveCursor(delta) {
+    let rows = visibleRows()
+    if (!rows.length) return clearCursor()
+    let idx = rows.indexOf(activeRow)
+    let count = activeRow ? (activeRow.subControlCount || 1) : 1
+    if (idx < 0) {
+      activeRow = rows[delta < 0 ? rows.length - 1 : 0]
+      routingControl = 0
+    } else if (delta > 0 && routingControl + 1 < count) routingControl++
+    else if (delta < 0 && routingControl > 0) routingControl--
+    else {
+      let next = Math.max(0, Math.min(rows.length - 1, idx + delta))
+      if (next === idx) return
+      activeRow = rows[next]
+      routingControl = delta < 0 ? (activeRow.subControlCount || 1) - 1 : 0
     }
-    if (activeTab === 4) {
-      if (selectedIndex === outputGroupCreateIndex) outputGroupCreateRow.activate()
-      else if (selectedIndex < newRuleAppIndex) {
-        var groupRow = outputGroupRepeater.itemAt(selectedIndex - outputGroupStartIndex)
-        if (groupRow && routingControl === 0) groupRow.toggleMemberMenu()
-        else if (groupRow && routingControl === groupRow.memberLevels.length + 1)
-          deleteOutputGroup(groupRow.modelData)
-      } else if (selectedIndex === newRuleAppIndex) newRuleAppRow.toggleAppMenu()
-      else if (selectedIndex === newRuleDeviceIndex) newRuleDeviceRow.toggleDeviceMenu()
-      else if (selectedIndex < managedDeviceStartIndex) {
-        var ruleRow = routingRuleRepeater.itemAt(selectedIndex - routingRuleStartIndex)
-        if (ruleRow && routingControl === 0) ruleRow.toggleTargetMenu()
-        else if (ruleRow) deleteAppRule(ruleRow.modelData.app, ruleRow.modelData.direction)
-      } else {
-        var deviceIndex = selectedIndex - managedDeviceStartIndex
-        if (deviceIndex >= 0 && deviceIndex < managedDevices.length) {
-          var managed = managedDevices[deviceIndex]
-          if (managed && routingControl === 0) aliasEditingDevice = managed.name
-          else if (managed && routingControl === 1) toggleDeviceFavorite(managed.name, managed.favorite)
-          else if (managed) toggleDeviceHidden(managed.name, managed.hidden)
-        }
-      }
-      return
-    }
-    if (activeTab === 3) {
-      if (selectedIndex === 0) saveCurrentScene()
-      else applySceneAt(selectedIndex - 1)
-      return
-    }
-    if (activeTab === 2) {
-      if (selectedIndex === captureNotificationIndex) {
-        setCaptureNotifications(!captureNotifications)
-        return
-      }
-      var policyToggle = policyToggleAtCursor()
-      if (policyToggle)
-        setPolicySetting(policyToggle.key,
-          Model.mapValue(policySettings, policyToggle.key, false) !== true)
-      return
-    }
-    if (activeTab === 0 && selectedIndex === 0) {
-      setOutputOverdrive(!outputOverdrive)
-      return
-    }
-    if (activeTab === 0 && selectedIndex === compactDevicesIndex) {
-      setCompactDevices(!compactDevices)
-      return
-    }
-    if (activeTab === 0 && selectedIndex === wheelAdjustsSlidersIndex) {
-      setAudioControlSetting("wheelAdjustsSliders", !wheelAdjustsSliders)
-      return
-    }
-    if (activeTab === 0
-        && (selectedIndex === outputBalanceIndex || selectedIndex === inputBalanceIndex)) {
-      var balanceNode = selectedIndex === outputBalanceIndex ? outputDevice : inputDevice
-      setBalance(balanceNode, 0)
-      return
-    }
-    if (activeTab === 0 && selectedIndex >= audioPortStartIndex
-        && selectedIndex < deviceProfileStartIndex) {
-      var portRow = audioPortRepeater.itemAt(selectedIndex - audioPortStartIndex)
-      if (portRow) portRow.togglePortMenu()
-      return
-    }
-    if (activeTab === 0 && selectedIndex === microphoneTestIndex) {
-      if (profileSetPending || portSetPending || sceneController.busy
-          || policy.writing || diagnosticsMutationBusy) return
-      microphoneTest.activate()
-      return
-    }
-    if (activeTab === 0 && selectedIndex >= pcmStartIndex) {
-      var pcmRow = pcmRepeater.itemAt(selectedIndex - pcmStartIndex)
-      if (pcmRow) pcmRow.togglePortMenu()
-      return
-    }
-    if (activeTab === 1 && selectedIndex === 0) {
-      if (!bluetoothAutoSwitchLoaded || policy.busy || policyMutationBlocked) return
-      setBluetoothAutoSwitch(!bluetoothAutoSwitch)
-      return
-    }
-    if (activeTab === 1 && selectedIndex === 1) {
-      if (!bluetoothProfilePreferenceLoaded || policy.busy || policyMutationBlocked) return
-      bluetoothPreferenceRow.togglePreferenceMenu()
-      return
-    }
-    var row = activeTab === 0
-      ? deviceProfileRepeater.itemAt(selectedIndex - deviceProfileStartIndex)
-      : bluetoothProfileRepeater.itemAt(selectedIndex - 2)
-    if (row) row.toggleProfileMenu()
+    if (activeTab === 4) Qt.callLater(() => {
+      let t = root.activeRow && root.activeRow.keyboardTarget ? root.activeRow.keyboardTarget(root.routingControl) : root.activeRow
+      root.ensureCursorVisible(t)
+    })
   }
-
-  function requestRecovery() {
-    if (graphMutationBusy || diagnostics.busy
-        || !diagnostics.snapshot.capabilities.recovery) return
-    recoveryConfirm.selectedIndex = 1
-    recoveryConfirmOpen = true
+  function handleMenuToggled(open) {
+    profileMenuCount = Math.max(0, profileMenuCount + (open ? 1 : -1))
+    if (!open) focusCatcher()
   }
-
-  function cancelRecovery() {
-    recoveryConfirmOpen = false
-    Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+  function selectTab(index) {
+    let next = Math.max(0, Math.min(5, index))
+    if (next === activeTab) return
+    closeAllMenus()
+    aliasEditingDevice = ""
+    activeTab = next
+    clearCursor()
+    Model.scrollToItem(scrollArea, content, 0, 0, true)
   }
-
-  function confirmRecovery() {
-    diagnostics.runRecovery()
-    recoveryConfirmOpen = false
-    Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+  function ensureCursorVisible(item) { if (keyboardScrolling) Model.scrollToItem(scrollArea, item, Style.space(100), Style.space(12), false) }
+  function runCatalogRequest(method, params, pendingProp, errProp, timeout) {
+    if (!service || audioMutationBusy) return
+    root[errProp] = ""
+    root[pendingProp] = true
+    service.call(root, method, params, (res, err) => {
+      root[pendingProp] = false
+      root[errProp] = err ? err.message : (res && res.message ? res.message : "")
+    }, { timeout })
   }
-
-  // Mouse hovering claims the cursor without scrolling: the wheel and the
-  // keyboard own scroll position here. Keyboard steps opt in below.
-  property bool keyboardScrolling: false
-
-  function ensureCursorVisible(item) {
-    if (!keyboardScrolling) return
-    if (!item || !scrollArea) return
-    var flick = scrollArea.contentItem
-    if (!flick || flick.contentY === undefined) return
-    var point = item.mapToItem(flick.contentItem || flick, 0, 0)
-    var top = point.y
-    var bottom = top + (item.height || 0)
-    var topMargin = Style.space(100)
-    var bottomMargin = Style.space(12)
-    if (top < flick.contentY + topMargin)
-      flick.contentY = Math.max(0, top - topMargin)
-    else if (bottom > flick.contentY + flick.height - bottomMargin)
-      flick.contentY = bottom + bottomMargin - flick.height
+  function setAudioProfile(card, profile) { if (card && card.identity && profile) runCatalogRequest("profile.set", { identity: card.identity, profile }, "profileSetPending", "profileSetError", 100000) }
+  function setAudioPort(port, value) { if (port && port.identity && value) runCatalogRequest("port.set", { identity: port.identity, port: value }, "portSetPending", "portSetError", 15000) }
+  function showStatus(kind, text, isError) {
+    toast = ({ kind, text, error: !!isError })
+    statusTimer.restart()
   }
-
-  function setAudioProfile(card, profile) {
-    if (!card || !card.identity || !profile || !service || audioMutationBusy) return
-    profileSetError = ""
-    profileSetPending = true
-    service.request("profile.set", { identity: card.identity, profile: profile }, function(result, failure) {
-      if (root.destroying) return
-      root.profileSetPending = false
-      root.profileSetError = failure ? failure.message : (result && result.message ? result.message : "")
-    }, { timeout: 100000 })
-  }
-
-  function setAudioPort(port, value) {
-    if (!port || !port.identity || !value || !service || audioMutationBusy) return
-    portSetError = ""
-    portSetPending = true
-    service.request("port.set", { identity: port.identity, port: value }, function(_result, failure) {
-      if (root.destroying) return
-      root.portSetPending = false
-      root.portSetError = failure ? failure.message : ""
-    }, { timeout: 15000 })
-  }
-
-  function setBluetoothAutoSwitch(enabled) {
-    if (policyMutationBlocked) return
-    policy.setSetting("bluetooth.autoswitch-to-headset-profile", enabled)
-  }
-
-  function setBluetoothProfilePreference(value) {
-    if (policyMutationBlocked) return
-    policy.setSetting("bluetooth.profile-preference", value)
-  }
-
-  Process {
-    id: windowRuleProc
-    command: runtime.scriptCommand("prepare-advanced-window")
-    onExited: function(_exitCode) {
-      if (root.destroying) return
-      // The placement helper below remains a fallback if Hyprland rejected
-      // the pre-map rule. Do not leave the settings inaccessible on another
-      // compositor merely because it has no Hyprland rule API.
-      root.windowRuleReady = true
-      root.showOnCurrentWorkspace()
-    }
-  }
-
+  function clearToast(kind) { if (toast.kind === kind) toast = ({ kind: "", text: "", error: false }) }
   function runRuleWrite(args) {
-    routingStatus = ""
+    clearToast("routing")
     return rulesStore.write(args)
   }
+  function runScene(index, fn) {
+    let scene = index < 0 ? true : audioScenes[index]
+    if (!scene || sceneMutationBusy) return
+    clearToast("scene")
+    fn(scene)
+  }
+  function nextSceneName() { return sceneController.nextName(audioScenes) }
+  function saveCurrentScene() { runScene(-1, () => sceneController.saveNew(audioScenes)) }
+  function deleteSceneAt(index) { runScene(index, s => sceneController.remove(s)) }
+  function finishRecoveryDialog(confirmed) {
+    if (confirmed) diagnostics.runRecovery()
+    recoveryConfirmOpen = false
+    focusCatcher()
+  }
+  function diagGraphDesc() {
+    let g = diagSnap.graph
+    if (!g.available) return AudioI18n.t("diag.graph.unavailable", "Graph timing is unavailable")
+    let d = [
+      g.rate > 0 && AudioI18n.tf("diag.graph.rate", AudioI18n.formatNumber(g.rate)),
+      g.quantum > 0 && AudioI18n.tnf("diag.graph.samples", g.quantum, AudioI18n.formatNumber(g.quantum)),
+      g.latencyMs > 0 && AudioI18n.tf("diag.graph.latency", AudioI18n.formatNumber(g.latencyMs))
+    ].filter(Boolean)
+    return d.length
+      ? AudioI18n.tf(g.source === "active" ? "diag.graph.activeSummary" : "diag.graph.configuredSummary", d.join(" · "))
+      : AudioI18n.t("diag.graph.noTiming", "No graph timing reported")
+  }
+  function diagGraphLoad() {
+    let g = diagSnap.graph
+    let loadVal = Math.round(g.loadPercent * 10) / 10
+    let load = g.loadPercent >= 0
+      ? AudioI18n.tf("diag.graph.peakDspLoad", AudioI18n.formatNumber(loadVal))
+      : (g.active ? AudioI18n.t("diag.graph.dspLoadUnavailable", "DSP load unavailable")
+        : AudioI18n.t("diag.graph.idle", "Graph currently idle"))
+    let errs = AudioI18n.tnf("diag.graph.xrunErrors", g.errors, AudioI18n.formatNumber(g.errors))
+    return AudioI18n.tf("diag.graph.loadSummary", load, errs)
+  }
+  function diagActionItems() {
+    let ch = diagDefaultOut ? diagDefaultOut.channels : 0
+    let chText = AudioI18n.formatNumber(ch)
+    let speakerDesc = diagnostics.speakerTesting
+      ? AudioI18n.t("diag.action.speakerTestPlaying", "Channel identification is playing on the default output.")
+      : diagCaps.speakerTest
+        ? (diagDefaultOut
+          ? AudioI18n.tnf("diag.action.speakerTestDescNamed", ch, chText, diagDefaultOut.label)
+          : AudioI18n.tnf("diag.action.speakerTestDescDefault", ch, chText))
+        : AudioI18n.t("diag.action.speakerTestUnavailable", "No testable default output or speaker-test command is available.")
+    return [
+      { title: diagnostics.speakerTesting
+          ? AudioI18n.t("diag.action.stopSpeakerTest", "Stop speaker test")
+          : AudioI18n.t("diag.action.testSpeakerChannels", "Test speaker channels"),
+        desc: speakerDesc,
+        icon: diagnostics.speakerTesting ? "󰓛" : "󰓃", busy: false, urgent: false,
+        ok: diagnostics.speakerTesting || (diagCaps.speakerTest && !diagnostics.mutationBlocked && !diagnostics.busy),
+        fn: () => diagnostics.toggleSpeakerTest() },
+      { title: AudioI18n.t("diag.action.copyReport", "Copy support report"),
+        desc: diagnostics.copying
+          ? AudioI18n.t("diag.action.copyReportBusy", "Building the report…")
+          : (diagCaps.clipboard
+            ? AudioI18n.t("diag.action.copyReportDesc", "Copy a sanitized snapshot suitable for an issue report.")
+            : AudioI18n.t("diag.action.copyReportNoClipboard", "A Wayland clipboard command is not available.")),
+        icon: "󰆏", busy: diagnostics.copying, urgent: false,
+        ok: diagnostics.serviceReady && diagCaps.supportReport && diagCaps.clipboard && !diagnostics.refreshing
+          && !diagnostics.speakerTesting && !diagnostics.recovering,
+        fn: () => diagnostics.copySupportReport() },
+      { title: AudioI18n.t("diag.action.recovery", "Run Omarchy audio recovery"),
+        desc: diagCaps.recovery
+          ? AudioI18n.t("diag.action.recoveryDesc", "After confirmation, open omarchy-restart-audio in a visible terminal. Audio will be interrupted.")
+          : AudioI18n.t("diag.action.recoveryUnavailable", "Omarchy's recovery command or terminal launcher is not available."),
+        icon: "󰑓", busy: false, urgent: true, ok: diagCaps.recovery && !diagnostics.mutationBlocked && !diagnostics.busy,
+        fn: () => {
+          if (root.graphMutationBusy || diagnostics.busy || !root.diagCaps.recovery) return
+          recoveryConfirm.selectedIndex = 1
+          root.recoveryConfirmOpen = true
+        } }
+    ]
+  }
 
+  component TabPage: Column {
+    required property int tab
+    visible: root.activeTab === tab
+    width: parent ? parent.width : 0
+    spacing: Style.space(18)
+  }
+  component NavAction: AudioActionRow { nav: root }
+  component NavDropdown: AudioDropdownRow { nav: root }
+  component BalanceEnd: PlainText {
+    dim: 1.35
+    font.pixelSize: Style.font.caption
+    Layout.preferredWidth: Style.space(12)
+  }
+  component NavSlider: AudioRow {
+    id: sr
+    property string title: ""
+    property string subtitle: ""
+    property real value: 0
+    property bool balanceMode: false
+    signal committed(real value)
+    nav: root
+    bodySpacing: balanceMode ? Style.space(4) : Style.space(6)
+    function activateRow() { if (balanceMode && enabled) committed(0) }
+    function adjustRow(dx) {
+      if (enabled) committed(Math.max(balanceMode ? -1 : 0, Math.min(1, value + dx * (balanceMode ? 0.1 : 0.05))))
+    }
+    RowLayout {
+      width: parent.width
+      spacing: Style.space(12)
+      AudioRowLabels {
+        Layout.fillWidth: true
+        title: sr.title
+        subtitle: sr.subtitle
+        subtitleWrap: Text.WordWrap
+      }
+      PlainText {
+        text: sr.balanceMode
+          ? (Math.abs(sr.value) < 0.05 ? AudioI18n.t("balance.center", "CENTER")
+            : AudioI18n.tf(sr.value < 0 ? "balance.left" : "balance.right", AudioI18n.formatNumber(Math.round(Math.abs(sr.value) * 100))))
+          : AudioI18n.tf("common.percent", AudioI18n.formatNumber(Math.round((srSlider.dragging ? srSlider.liveValue : sr.value) * 100)))
+        dim: 1.4
+        font.pixelSize: Style.font.caption
+        font.bold: true
+      }
+    }
+    RowLayout {
+      LayoutMirroring.enabled: sr.balanceMode ? false : sr.LayoutMirroring.enabled
+      LayoutMirroring.childrenInherit: true
+      width: parent.width
+      spacing: sr.balanceMode ? Style.space(8) : 0
+      BalanceEnd {
+        visible: sr.balanceMode
+        text: "L"
+      }
+      AudioSlider {
+        id: srSlider
+        Layout.fillWidth: true
+        wheelAdjustsSliders: root.wheelAdjustsSliders
+        minimum: sr.balanceMode ? -1 : 0
+        tickCount: sr.balanceMode ? 3 : 5
+        value: sr.value
+        enabled: sr.enabled
+        onMoved: v => { if (sr.balanceMode) sr.committed(v) }
+        onReleased: v => sr.committed(v)
+      }
+      BalanceEnd {
+        visible: sr.balanceMode
+        text: "R"
+      }
+    }
+  }
+  component SettingToggle: NavAction {
+    required property string settingKey
+    toggle: true
+    enabled: root.canWriteSettings
+    onActivated: root.setAudioControlSetting(settingKey, !checked)
+  }
+  component ToastNote: AudioNote {
+    required property string kind
+    property string fallbackError: ""
+    readonly property bool hasToast: root.toast.kind === kind && root.toast.text !== ""
+    text: hasToast ? root.toast.text : fallbackError
+    isError: true
+    urgent: hasToast ? root.toast.error : true
+  }
+  component ProfileSection: Column {
+    id: ps
+    required property string title
+    required property string emptyText
+    required property bool bluetooth
+    required property bool active
+    readonly property var cards: Model.audioCardsByBluetooth(root.audioCards, bluetooth)
+    width: parent ? parent.width : 0
+    spacing: Style.space(18)
+    PanelSeparator {}
+    AudioNote {
+      visible: ps.cards.length === 0
+      text: root.profilesLoaded ? ps.emptyText : AudioI18n.t("devices.loadingProfiles", "Loading device profiles…")
+    }
+    AudioSection {
+      visible: ps.cards.length > 0
+      title: ps.title
+      bodySpacing: Style.space(12)
+      Repeater {
+        model: ps.active ? ps.cards : []
+        delegate: AudioProfileRow {
+          required property var modelData
+          nav: root
+          card: modelData
+          currentProfile: String(modelData.activeProfile || "off")
+          options: Model.audioProfileOptions(modelData, AudioI18n)
+          menuEnabled: !root.audioMutationBusy
+          onProfileSelected: p => root.setAudioProfile(modelData, p)
+        }
+      }
+    }
+  }
+
+  AudioRuntime { id: runtime }
+  Item {
+    id: policy
+    readonly property var settings: root.service ? root.service.policies : ({})
+    readonly property bool loaded: root.serviceReady && root.service.snapshot.graphReady === true
+    property string error: ""
+    property string pendingKey: ""
+    readonly property bool writing: pendingKey !== ""
+    readonly property bool busy: writing || (!!root.service && root.service.transactionBusy)
+    readonly property var coreDefinitions: [
+      { key: "node.features.audio.mono", label: AudioI18n.t("policy.mono.label", "Mono audio"),
+        description: AudioI18n.t("policy.mono.desc", "Mix left and right output channels so every sound is audible from either speaker.") },
+      { key: "linking.pause-playback", label: AudioI18n.t("policy.pauseOnLoss.label", "Pause on output loss"),
+        description: AudioI18n.t("policy.pauseOnLoss.desc", "Pause compatible media players when their active output device disappears.") },
+      { key: "device.routes.mute-on-alsa-playback-removed", label: AudioI18n.t("policy.muteWiredDisconnect.label", "Mute after wired disconnect"),
+        description: AudioI18n.t("policy.muteWiredDisconnect.desc", "Keep playback muted instead of unexpectedly moving it to another output.") },
+      { key: "device.routes.mute-on-bluetooth-playback-removed", label: AudioI18n.t("policy.muteBluetoothDisconnect.label", "Mute after Bluetooth disconnect"),
+        description: AudioI18n.t("policy.muteBluetoothDisconnect.desc", "Prevent private audio from jumping to speakers when Bluetooth drops.") }
+    ]
+    readonly property var volumeDefinitions: [
+      { key: "device.routes.default-sink-volume", label: AudioI18n.t("policy.defaultSinkVolume.label", "New output devices"),
+        description: AudioI18n.t("policy.defaultSinkVolume.desc", "Starting level before WirePlumber has remembered a volume for the device.") },
+      { key: "device.routes.default-source-volume", label: AudioI18n.t("policy.defaultSourceVolume.label", "New input devices"),
+        description: AudioI18n.t("policy.defaultSourceVolume.desc", "Starting level before WirePlumber has remembered a volume for the microphone.") },
+      { key: "node.stream.default-playback-volume", label: AudioI18n.t("policy.defaultPlaybackVolume.label", "New playback apps"),
+        description: AudioI18n.t("policy.defaultPlaybackVolume.desc", "Starting level for applications that have not played audio before.") },
+      { key: "node.stream.default-capture-volume", label: AudioI18n.t("policy.defaultCaptureVolume.label", "New recording apps"),
+        description: AudioI18n.t("policy.defaultCaptureVolume.desc", "Starting level for applications that have not recorded before.") }
+    ]
+    readonly property var experimentalDefinitions: [
+      { key: "monitor.alsa.autodetect-hdmi-channels", label: AudioI18n.t("policy.hdmiChannels.label", "Detect HDMI channel layout"),
+        description: AudioI18n.t("policy.hdmiChannels.desc", "Let WirePlumber infer HDMI channel counts. Experimental; some receivers report them incorrectly.") }
+    ]
+    readonly property var availableCore: coreDefinitions.filter(d => Model.hasOwn(settings, d.key))
+    readonly property var availableVolumes: volumeDefinitions.filter(d => Model.hasOwn(settings, d.key))
+    readonly property var availableExperimental: experimentalDefinitions.filter(d => Model.hasOwn(settings, d.key))
+    function setSetting(key, value) {
+      if (!loaded || busy || !Model.hasOwn(settings, key) || typeof settings[key] !== typeof value) return
+      if (typeof value === "number") {
+        if (!isFinite(value)) return
+        value = Math.max(0, Math.min(1, Math.round(value * 20) / 20))
+      }
+      if (value === settings[key]) return
+      error = ""
+      pendingKey = key
+      root.service.call(root, "policy.set", { generation: root.service.snapshot.generation, key, value }, (_r, err) => {
+        policy.pendingKey = ""
+        policy.error = err ? err.message : ""
+      })
+    }
+  }
+  AudioPcmController {
+    id: pcm
+    service: root.service
+    active: window.visible && root.activeTab === 0
+  }
+  AudioRulesController {
+    id: rulesStore
+    service: root.service
+    nodes: root.pipewireNodes
+    onWriteFinished: ok => {
+      let msg = ok ? root.pendingRuleAppMessage : rulesStore.error
+      root.pendingRuleAppMessage = ""
+      if (!ok || msg) root.showStatus("routing", msg, !ok)
+    }
+    onGroupFinished: (action, msg, isErr) => {
+      if (!isErr && action === "create") root.newOutputGroupName = ""
+      if (!isErr && action === "create") root.newOutputGroupMembers = []
+      root.showStatus("group", msg, isErr)
+    }
+  }
+  AudioDiagnosticsController {
+    id: diagnostics
+    service: root.service
+    speakerTestPath: runtime.scriptsDir + "/audio-speaker-test"
+    recoveryPath: runtime.scriptsDir + "/audio-recovery"
+    sessionActive: window.visible && root.activeTab === 5 && !root.recoveryConfirmOpen
+    mutationBlocked: root.graphMutationBusy
+  }
   AudioSceneController {
     id: sceneController
     service: root.service
-    onCaptureFailed: function(error) { root.showSceneStatus(error, true) }
-    onCaptureFinished: function(scene) {
-      root.sceneWritePending = true
-      root.service.request("scenes.save", { name: scene.name, scene: scene }, function(_result, error) {
-        if (root.destroying) return
-        root.sceneWritePending = false
-        root.showSceneStatus((error ? "Could not save" : "Saved") + " scene '" + scene.name + "'", !!error)
-      })
-    }
-    onApplyFinished: function(result) {
-      var text = "Applied scene '" + result.name + "'"
-      if (result.errors.length > 0)
-        root.showSceneStatus(text + ", but some steps failed", true)
-      else if (result.skipped.length > 0)
-        root.showSceneStatus(text + " · skipped: " + result.skipped.join(", "), false)
-      else
-        root.showSceneStatus(text, false)
-    }
+    onFinished: (msg, isErr) => root.showStatus("scene", msg, isErr)
   }
-
-  Timer {
-    id: sceneStatusTimer
-    interval: 6000
-    onTriggered: root.sceneStatus = ""
-  }
-
-
-  function showSceneStatus(text, isError) {
-    sceneStatus = text
-    sceneStatusIsError = isError
-    sceneStatusTimer.restart()
-  }
-
-  Timer {
-    id: outputGroupStatusTimer
-    interval: 6000
-    onTriggered: root.outputGroupStatus = ""
-  }
-
-  function showOutputGroupStatus(text, isError) {
-    outputGroupStatus = text
-    outputGroupStatusIsError = isError
-    outputGroupStatusTimer.restart()
-  }
-
-  Timer {
-    id: routingStatusTimer
-    interval: 6000
-    onTriggered: root.routingStatus = ""
-  }
-
-  function showRoutingStatus(text, isError) {
-    routingStatus = text
-    routingStatusIsError = isError
-    routingStatusTimer.restart()
-  }
-
-  function nextSceneName() {
-    var used = []
-    for (var i = 0; i < audioScenes.length; i++) used.push(audioScenes[i].name)
-    for (var n = 1; n < 100; n++)
-      if (used.indexOf("Scene " + n) === -1) return "Scene " + n
-    return "Scene " + Math.floor(Math.random() * 100000)
-  }
-
-  function saveCurrentScene() {
-    if (sceneMutationBusy) return
-    sceneStatus = ""
-    sceneController.capture(nextSceneName())
-  }
-
-  function applySceneAt(index) {
-    var scene = index >= 0 ? audioScenes[index] : null
-    if (!scene || sceneMutationBusy) return
-    sceneStatus = ""
-    sceneController.apply(scene)
-  }
-
-  function deleteSceneAt(index) {
-    var scene = index >= 0 ? audioScenes[index] : null
-    if (!scene || sceneMutationBusy) return
-    sceneStatus = ""
-    sceneWritePending = true
-    service.request("scenes.delete", { name: scene.name }, function(_result, error) {
-      if (root.destroying) return
-      root.sceneWritePending = false
-      if (error) root.showSceneStatus("Could not delete the scene", true)
-    })
-  }
-
-  // ---- Routing tab helpers ----
-
-  function deviceAliasFor(name) {
-    return rulesStore.aliasFor(name)
-  }
-
-  function ruleDeviceLabel(name) {
-    return rulesStore.deviceLabel(name)
-  }
-
-  function ruleTargetLive(name) {
-    return rulesStore.targetIsLive(name)
-  }
-
-  function ruleTargetOptions(storedTarget) {
-    return rulesStore.optionsFor("playback", storedTarget)
-  }
-
-  function recordingRuleTargetOptions(storedTarget) {
-    return rulesStore.optionsFor("recording", storedTarget)
-  }
-
-  readonly property var outputGroups: rulesStore.outputGroups
-  readonly property var outputGroupMemberOptions: rulesStore.outputGroupMemberOptions
-  readonly property var managedDevices: rulesStore.managedDevices
-  readonly property var newRuleAppOptions: rulesStore.availableApplicationLabels
-
-  function createOutputGroup() {
-    var name = String(newOutputGroupName || "").trim()
-    var members = Model.listSnapshot(newOutputGroupMembers)
-    if (name === "" || members.length < 2 || routingMutation) return
-    outputGroupStatus = ""
-    if (!outputGroupController.createGroup(name, members))
-      showOutputGroupStatus("Another routing change is still finishing", true)
-  }
-
-  function updateOutputGroup(group, members) {
-    if (!group || routingMutation) return
-    var next = Model.listSnapshot(members)
-    if (next.length < 2) {
-      showOutputGroupStatus("An output group needs at least two devices", true)
-      return
-    }
-    outputGroupStatus = ""
-    if (!outputGroupController.updateGroup(group.id, group.name, next))
-      showOutputGroupStatus("Another routing change is still finishing", true)
-  }
-
-  function deleteOutputGroup(group) {
-    if (!group || routingMutation) return
-    outputGroupStatus = ""
-    if (!outputGroupController.deleteGroup(group.id))
-      showOutputGroupStatus("Another routing change is still finishing", true)
-  }
-
-  onManagedDevicesChanged: {
-    if (aliasEditingDevice === "") return
-    for (var i = 0; i < managedDevices.length; i++)
-      if (managedDevices[i].name === aliasEditingDevice) return
-    cancelAliasEdit()
-  }
-
-  function cancelAliasEdit() {
-    aliasEditingDevice = ""
-  }
-
-  // Renaming pulls keyboard focus into the text field; once the edit ends,
-  // hand focus back so Escape and navigation work again.
-  onAliasEditingDeviceChanged: {
-    if (aliasEditingDevice === "" && window.visible)
-      Qt.callLater(function() { keyCatcher.forceActiveFocus() })
-  }
-
-  function commitAliasEdit(name, text) {
-    var trimmed = String(text || "").trim()
-    if (runRuleWrite(["set-alias", name, trimmed])) cancelAliasEdit()
-    else showRoutingStatus("Another routing change is still finishing", true)
-  }
-
-  function toggleDeviceFavorite(name, currentFavorite) {
-    runRuleWrite(["set-flag", name, "favorite", currentFavorite ? "false" : "true"])
-  }
-
-  function toggleDeviceHidden(name, currentHidden) {
-    runRuleWrite(["set-flag", name, "hidden", currentHidden ? "false" : "true"])
-  }
-
-  function deleteAppRule(appKey, direction) {
-    runRuleWrite(["del-app", appKey, direction])
-  }
-
-  function changeAppRuleTarget(appKey, direction, targetName) {
-    if (targetName === "") runRuleWrite(["del-app", appKey, direction])
-    else runRuleWrite(["set-app", appKey, direction, targetName])
-  }
-
-  PwObjectTracker { objects: root.outputDevice ? [root.outputDevice] : [] }
-  PwObjectTracker { objects: root.inputDevice ? [root.inputDevice] : [] }
-
   AudioMicrophoneTestController {
     id: microphoneTest
     service: root.service
@@ -1050,72 +594,84 @@ Item {
     inputDeviceLive: root.mutableAudioNode(root.inputDevice)
     sessionActive: window.visible
   }
+  Connections {
+    target: root.service
+    function onProfilesChanged() { root.refreshDeviceCatalog() }
+    function onPortsChanged() { root.refreshDeviceCatalog() }
+    function onSettingsLoadedChanged() { if (root.service.settingsLoaded) root.enforceOutputVolumeLimit() }
+    function onQuickPanelOpened() {
+      root.quickPanelProxyOpen = false
+      root.close()
+    }
+  }
+  Process {
+    id: windowRuleProc
+    command: ["/bin/bash", runtime.scriptsDir + "/prepare-advanced-window"]
+    onExited: {
+      if (root.destroying) return
+      root.windowRuleReady = true
+      root.showOnCurrentWorkspace()
+    }
+  }
+  Timer {
+    id: statusTimer
+    interval: 6000
+    onTriggered: root.toast = ({ kind: "", text: "", error: false })
+  }
+  PwObjectTracker { objects: [root.outputDevice, root.inputDevice].filter(Boolean) }
 
   FloatingWindow {
     id: window
-    title: "Advanced Audio Control"
+    title: AudioI18n.t("app.title", "Advanced Audio Control")
     visible: false
-    color: root.background
+    color: Commons.Color.background
     implicitWidth: 680
     implicitHeight: 560
     minimumSize: Qt.size(640, 440)
-
-    onVisibleChanged: {
-      if (!visible && !root.closingFromHost) {
-        if (root.shell && typeof root.shell.hide === "function")
-          root.shell.hide("ssupt.audio-control")
-      }
-    }
+    onVisibleChanged: if (!visible && !root.closingFromHost && root.shell && root.shell.hide) root.shell.hide("ssupt.audio-control")
 
     FocusScope {
       anchors.fill: parent
       focus: true
-      LayoutMirroring.enabled: Qt.application.layoutDirection === Qt.RightToLeft
+      LayoutMirroring.enabled: AudioI18n.rightToLeft || Qt.application.layoutDirection === Qt.RightToLeft
       LayoutMirroring.childrenInherit: true
-
-      HoverHandler {
-        // Scrolling content under a still pointer must not claim the cursor.
-        onPointChanged: root.keyboardScrolling = false
-      }
+      HoverHandler { onPointChanged: root.keyboardScrolling = false }
 
       PanelKeyCatcher {
         id: keyCatcher
         anchors.fill: parent
-        blocked: root.profileMenuOpen || root.aliasEditingDevice !== ""
-          || outputGroupCreateRow.nameFocused
-        onMoveRequested: function(dx, dy) {
+        blocked: root.profileMenuCount > 0 || root.aliasEditingDevice !== "" || outputGroupCreateRow.nameFocused
+        onMoveRequested: (dx, dy) => {
           if (root.recoveryConfirmOpen) {
-            if (dx !== 0) recoveryConfirm.selectedIndex = recoveryConfirm.selectedIndex === 0 ? 1 : 0
+            if (dx !== 0) recoveryConfirm.selectedIndex = 1 - recoveryConfirm.selectedIndex
             return
           }
           root.keyboardScrolling = true
           if (dx !== 0) {
             root.cursorActive = true
-            if (root.activeTab === 0) root.adjustBalanceAtCursor(dx)
-            else if (root.activeTab === 2) root.adjustPolicyVolumeAtCursor(dx)
-            else if (root.activeTab === 4) root.adjustRoutingLevelAtCursor(dx)
-            return
-          }
-          if (!root.cursorActive) { root.cursorActive = true; return }
-          if (dy !== 0) root.moveCursor(dy)
+            if (root.activeRow && root.activeRow.visible) root.activeRow.adjustRow(dx, root.routingControl)
+          } else if (!root.cursorActive) {
+            root.cursorActive = true
+            if (!root.activeRow || !root.activeRow.visible) root.moveCursor(1)
+          } else if (dy !== 0) root.moveCursor(dy)
         }
-        onTabRequested: function(direction) {
-          if (root.recoveryConfirmOpen) {
-            recoveryConfirm.selectedIndex = recoveryConfirm.selectedIndex === 0 ? 1 : 0
-            return
-          }
+        onTabRequested: dir => {
+          if (root.recoveryConfirmOpen) return recoveryConfirm.selectedIndex = 1 - recoveryConfirm.selectedIndex
           root.keyboardScrolling = true
-          root.switchTab(direction)
+          root.selectTab((root.activeTab + (dir < 0 ? 5 : 1)) % 6)
         }
         onActivateRequested: {
-          if (root.recoveryConfirmOpen) {
-            if (recoveryConfirm.selectedIndex === 0) root.cancelRecovery()
-            else root.confirmRecovery()
-          } else root.activateCursor()
+          if (root.recoveryConfirmOpen) root.finishRecoveryDialog(recoveryConfirm.selectedIndex !== 0)
+          else if (root.cursorActive && root.activeRow && root.activeRow.visible) {
+            root.activeRowIndex = root.visibleRows().indexOf(root.activeRow)
+            root.activeRow.activateRow(root.routingControl)
+          }
         }
         onCloseRequested: {
-          if (root.recoveryConfirmOpen) root.cancelRecovery()
-          else root.requestClose()
+          if (root.recoveryConfirmOpen) return root.finishRecoveryDialog(false)
+          root.resetWindowState()
+          if (root.shell && root.shell.hide) root.shell.hide("ssupt.audio-control")
+          else window.visible = false
         }
 
         Column {
@@ -1123,1454 +679,590 @@ Item {
           anchors.fill: parent
           anchors.margins: Style.space(22)
           spacing: Style.space(18)
-
           Column {
             id: fixedHeader
             width: parent.width
             spacing: Style.space(18)
-
-            Row {
-              width: parent.width
-              spacing: Style.space(14)
-
-              Text {
-                id: headerIcon
-                textFormat: Text.PlainText
-                text: ""
-                color: root.foreground
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.display
-                anchors.verticalCenter: parent.verticalCenter
-              }
-
-              Column {
-                width: Math.max(0, parent.width - headerIcon.width - parent.spacing)
-                spacing: Style.space(3)
-
-                Text {
-                  textFormat: Text.PlainText
-                  text: "Audio"
-                  color: root.foreground
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.iconLarge
-                  font.bold: true
-                }
-
-                Text {
-                  textFormat: Text.PlainText
-                  width: parent.width
-                  text: "Configure devices, automation, safety, and live audio diagnostics."
-                  color: Qt.darker(root.foreground, 1.35)
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
-                  wrapMode: Text.WordWrap
+            PanelHero {
+              title: AudioI18n.t("audio.title", "Audio")
+              meta: AudioI18n.t("advanced.subtitle", "Configure devices, automation, safety, and live audio diagnostics.")
+              iconComponent: Component {
+                PlainText {
+                  text: ""
+                  font.pixelSize: Style.font.display
                 }
               }
             }
-
-            PanelSeparator { foreground: root.foreground }
-
+            PanelSeparator {}
             ButtonGroup {
-              options: [
-                { value: "devices", label: "Devices", icon: "󰓃" },
-                { value: "bluetooth", label: "Bluetooth", icon: "󰂯" },
-                { value: "policy", label: "Policy", icon: "󰒃" },
-                { value: "scenes", label: "Scenes", icon: "󰌨" },
-                { value: "routing", label: "Routing", icon: "󰘮" },
-                { value: "diagnostics", label: "Diagnostics", icon: "󰒓" }
-              ]
-              value: root.activeTab === 0 ? "devices"
-                : root.activeTab === 1 ? "bluetooth"
-                : root.activeTab === 2 ? "policy"
-                : root.activeTab === 3 ? "scenes"
-                : root.activeTab === 4 ? "routing" : "diagnostics"
+              options: root.tabSpecs
+              value: root.tabSpecs[root.activeTab].value
               focusable: false
-              foreground: root.foreground
-              background: root.background
-              fontFamily: root.fontFamily
-              onChanged: function(value) {
-                root.selectTab(value === "bluetooth" ? 1
-                  : value === "policy" ? 2
-                  : value === "scenes" ? 3
-                  : value === "routing" ? 4
-                  : value === "diagnostics" ? 5 : 0)
-              }
+              onChanged: val => root.selectTab(Math.max(0, root.tabSpecs.findIndex(t => t.value === val)))
             }
           }
-
           ScrollView {
             id: scrollArea
             width: parent.width
             height: Math.max(0, frame.height - fixedHeader.height - frame.spacing)
             clip: true
             ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
-            ScrollBar.vertical: ScrollBar {
-              id: advancedScrollBar
-              policy: content.implicitHeight > scrollArea.height
-                ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff
-              interactive: false
-              width: Style.space(5)
-              background: Item { }
-              contentItem: Rectangle {
-                implicitWidth: Style.space(3)
-                radius: 0
-                color: root.foreground
-                opacity: advancedScrollBar.active ? 0.55 : 0.25
-              }
-            }
+            ScrollBar.vertical: AudioScrollBar { needed: content.implicitHeight > scrollArea.height }
 
             Column {
               id: content
               width: scrollArea.availableWidth
               spacing: Style.space(18)
 
-              Column {
-                visible: root.activeTab === 0
-                width: parent.width
-                spacing: Style.space(8)
-
-                PanelSectionHeader {
-                  text: "OUTPUT RANGE"
-                  foreground: root.foreground
-                  fontFamily: root.fontFamily
-                }
-
-                CursorSurface {
-                  id: outputOverdriveRow
-                  width: parent.width
-                  implicitHeight: outputOverdriveContent.implicitHeight + Style.space(18)
-                  hasCursor: root.cursorActive && root.activeTab === 0 && root.selectedIndex === 0
-                  onHasCursorChanged: if (hasCursor) root.ensureCursorVisible(outputOverdriveRow)
-                  foreground: root.foreground
-                  fill: root.hoverFill
-                  bordered: true
-
-                  Row {
-                    id: outputOverdriveContent
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    anchors.leftMargin: Style.space(12)
-                    anchors.rightMargin: Style.space(12)
-                    spacing: Style.space(12)
-
-                    Column {
-                      width: parent.width - outputOverdriveToggle.width - parent.spacing
-                      spacing: Style.space(3)
-
-                      Text {
-                        textFormat: Text.PlainText
-                        width: parent.width
-                        text: "Allow volume boost"
-                        color: root.foreground
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.font.body
-                        font.bold: true
-                        elide: Text.ElideRight
-                      }
-
-                      Text {
-                        textFormat: Text.PlainText
-                        width: parent.width
-                        text: "Extend device and application output volume from 100% to 150%."
-                        color: Qt.darker(root.foreground, 1.35)
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.font.caption
-                        wrapMode: Text.WordWrap
-                      }
-                    }
-
-                    ToggleSwitch {
-                      id: outputOverdriveToggle
-                      checked: root.outputOverdrive
-                      interactive: false
-                      cursorRing: false
-                      foreground: root.foreground
-                      anchors.verticalCenter: parent.verticalCenter
-                    }
-                  }
-
-                  MouseArea {
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    enabled: root.audioControlSettingsWritable
-                      && !root.audioControlWritePending && !root.audioMutationBusy
-                    onContainsMouseChanged: if (containsMouse) root.setCursor(0)
-                    onClicked: root.setOutputOverdrive(!root.outputOverdrive)
+              TabPage {
+                tab: 0
+                AudioSection {
+                  title: AudioI18n.t("devices.section.outputRange", "OUTPUT RANGE")
+                  NavAction {
+                    toggle: true
+                    title: AudioI18n.t("devices.volumeBoost.title", "Allow volume boost")
+                    description: AudioI18n.t("devices.volumeBoost.desc", "Extend device and application output volume from 100% to 150%.")
+                    checked: root.outputOverdrive
+                    enabled: root.canWriteSettings && !root.audioMutationBusy
+                    onActivated: root.setOutputOverdrive(!root.outputOverdrive)
                   }
                 }
-              }
-
-              PanelSeparator {
-                visible: root.activeTab === 0
-                foreground: root.foreground
-              }
-
-              Column {
-                visible: root.activeTab === 0 && root.audioPorts.length > 0
-                width: parent.width
-                spacing: Style.space(12)
-
-                PanelSectionHeader {
-                  text: "DEVICE PORTS"
-                  foreground: root.foreground
-                  fontFamily: root.fontFamily
-                }
-
-                Repeater {
-                  id: audioPortRepeater
-                  model: (root.visitedTabs & 1) ? root.audioPorts : []
-
-                  AudioPortRow {
-                    id: audioPortDelegate
-                    required property var modelData
-                    required property int index
-                    width: parent.width
-                    port: modelData
-                    rowIndex: root.audioPortStartIndex + index
-                    hasCursor: root.cursorActive && root.activeTab === 0
-                      && root.selectedIndex === audioPortDelegate.rowIndex
-                    onHasCursorChanged: if (hasCursor) root.ensureCursorVisible(audioPortDelegate)
-                    foreground: root.foreground
-                    fill: root.hoverFill
-                    fontFamily: root.fontFamily
-                    menuEnabled: !root.audioMutationBusy
-                    onCursorRequested: root.setCursor(audioPortDelegate.rowIndex)
-                    onPortSelected: function(value) { root.setAudioPort(audioPortDelegate.port, value) }
-                    onMenuToggled: function(open) {
-                      root.updateProfileMenu(open)
-                      if (!open) Qt.callLater(function() { keyCatcher.forceActiveFocus() })
-                    }
-                  }
-                }
-              }
-
-              PanelSeparator {
-                visible: root.activeTab === 0 && root.audioPorts.length > 0
-                foreground: root.foreground
-              }
-
-              Column {
-                visible: root.activeTab === 1
-                width: parent.width
-                spacing: Style.space(8)
-
-                PanelSectionHeader {
-                  text: "BLUETOOTH POLICY"
-                  foreground: root.foreground
-                  fontFamily: root.fontFamily
-                }
-
-                CursorSurface {
-                  id: autoswitchRow
-                  width: parent.width
-                  implicitHeight: autoswitchContent.implicitHeight + Style.space(18)
-                  hasCursor: root.cursorActive && root.activeTab === 1 && root.selectedIndex === 0
-                  onHasCursorChanged: if (hasCursor) root.ensureCursorVisible(autoswitchRow)
-                  foreground: root.foreground
-                  fill: root.hoverFill
-                  bordered: true
-
-                  Row {
-                    id: autoswitchContent
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    anchors.leftMargin: Style.space(12)
-                    anchors.rightMargin: Style.space(12)
-                    spacing: Style.space(12)
-
-                    Column {
-                      width: parent.width - autoswitchToggle.width - parent.spacing
-                      spacing: Style.space(3)
-
-                      Text {
-                        textFormat: Text.PlainText
-                        width: parent.width
-                        text: "Automatic headset mode"
-                        color: root.foreground
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.font.body
-                        font.bold: true
-                        elide: Text.ElideRight
-                      }
-
-                      Text {
-                        textFormat: Text.PlainText
-                        width: parent.width
-                        text: "Switch to headset mode when an application records."
-                        color: Qt.darker(root.foreground, 1.35)
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.font.caption
-                        wrapMode: Text.WordWrap
-                      }
-                    }
-
-                    ToggleSwitch {
-                      id: autoswitchToggle
-                      checked: root.bluetoothAutoSwitch
-                      busy: policy.busy
-                      interactive: false
-                      cursorRing: false
-                      foreground: root.foreground
-                      anchors.verticalCenter: parent.verticalCenter
-                    }
-                  }
-
-                  MouseArea {
-                    anchors.fill: parent
-                    enabled: root.bluetoothAutoSwitchLoaded
-                      && !policy.busy && !root.policyMutationBlocked
-                    hoverEnabled: true
-                    cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-                    onContainsMouseChanged: if (containsMouse) root.setCursor(0)
-                    onClicked: root.setBluetoothAutoSwitch(!root.bluetoothAutoSwitch)
-                  }
-                }
-
-                AudioBluetoothPreferenceRow {
-                  id: bluetoothPreferenceRow
-                  width: parent.width
-                  hasCursor: root.cursorActive && root.activeTab === 1 && root.selectedIndex === 1
-                  onHasCursorChanged: if (hasCursor) root.ensureCursorVisible(bluetoothPreferenceRow)
-                  foreground: root.foreground
-                  fill: root.hoverFill
-                  fontFamily: root.fontFamily
-                  preference: root.bluetoothProfilePreference
-                  menuEnabled: root.bluetoothProfilePreferenceLoaded
-                    && !policy.busy && !root.policyMutationBlocked
-                  onCursorRequested: root.setCursor(1)
-                  onPreferenceSelected: function(value) { root.setBluetoothProfilePreference(value) }
-                  onMenuToggled: function(open) {
-                    root.updateProfileMenu(open)
-                    if (!open && window.visible) Qt.callLater(function() { keyCatcher.forceActiveFocus() })
-                  }
-                }
-              }
-
-              PanelSeparator {
-                visible: root.activeTab === 1
-                foreground: root.foreground
-              }
-
-              Column {
-                visible: root.activeTab === 2
-                width: parent.width
-                spacing: Style.space(18)
-
-                Text {
-                  textFormat: Text.PlainText
-                  visible: !root.policySettingsLoaded
-                  width: parent.width
-                  text: "Loading audio safety policies…"
-                  color: Qt.darker(root.foreground, 1.35)
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
-                }
-
-                Text {
-                  textFormat: Text.PlainText
-                  visible: root.policySettingsLoaded && root.wireplumberPolicyItemCount === 0
-                    && root.policyError === ""
-                  width: parent.width
-                  text: "This WirePlumber version does not expose the supported policy controls."
-                  color: Qt.darker(root.foreground, 1.35)
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
-                  wrapMode: Text.WordWrap
-                }
-
-                Text {
-                  textFormat: Text.PlainText
-                  visible: root.policySettingsLoaded && root.wireplumberPolicyItemCount > 0
-                  width: parent.width
-                  text: "WirePlumber policies apply system-wide and are saved immediately. Unsupported controls are hidden automatically."
-                  color: Qt.darker(root.foreground, 1.35)
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
-                  wrapMode: Text.WordWrap
-                }
-
-                Column {
-                  visible: root.availablePolicyCore.length > 0
-                  width: parent.width
-                  spacing: Style.space(8)
-
-                  PanelSectionHeader {
-                    text: "SAFETY & ACCESSIBILITY"
-                    foreground: root.foreground
-                    fontFamily: root.fontFamily
-                  }
-
+                AudioSection {
+                  visible: root.audioPorts.length > 0
+                  separator: true
+                  title: AudioI18n.t("devices.section.ports", "DEVICE PORTS")
+                  bodySpacing: Style.space(12)
                   Repeater {
-                    model: (root.visitedTabs & 4) ? root.availablePolicyCore : []
-
-                    AudioPolicyToggleRow {
-                      id: policyCoreRow
+                    model: (root.visitedTabs & 1) ? root.audioPorts : []
+                    delegate: NavDropdown {
                       required property var modelData
-                      required property int index
-                      width: parent.width
-                      definition: modelData
-                      checked: Model.mapValue(root.policySettings, modelData.key, false) === true
-                      busy: policy.busy && root.pendingPolicyKey === modelData.key
-                      enabled: root.policySettingsLoaded && !policy.busy
-                        && !root.policyMutationBlocked
-                      opacity: enabled ? 1 : 0.6
-                      hasCursor: root.cursorActive && root.activeTab === 2
-                        && root.selectedIndex === index
-                      foreground: root.foreground
-                      fill: root.hoverFill
-                      fontFamily: root.fontFamily
-                      onHasCursorChanged: if (hasCursor) root.ensureCursorVisible(policyCoreRow)
-                      onHovered: root.setCursor(index)
-                      onActivated: root.setPolicySetting(modelData.key, !checked)
-                    }
-                  }
-                }
-
-                PanelSeparator {
-                  visible: root.availablePolicyCore.length > 0
-                    && root.availablePolicyExperimental.length > 0
-                  foreground: root.foreground
-                }
-
-                Column {
-                  visible: root.availablePolicyExperimental.length > 0
-                  width: parent.width
-                  spacing: Style.space(8)
-
-                  PanelSectionHeader {
-                    text: "EXPERIMENTAL"
-                    foreground: root.foreground
-                    fontFamily: root.fontFamily
-                  }
-
-                  Repeater {
-                    model: (root.visitedTabs & 4) ? root.availablePolicyExperimental : []
-
-                    AudioPolicyToggleRow {
-                      id: policyExperimentalRow
-                      required property var modelData
-                      required property int index
-                      readonly property int rowIndex: root.policyExperimentalStartIndex + index
-                      width: parent.width
-                      definition: modelData
-                      checked: Model.mapValue(root.policySettings, modelData.key, false) === true
-                      busy: policy.busy && root.pendingPolicyKey === modelData.key
-                      enabled: root.policySettingsLoaded && !policy.busy
-                        && !root.policyMutationBlocked
-                      opacity: enabled ? 1 : 0.6
-                      hasCursor: root.cursorActive && root.activeTab === 2
-                        && root.selectedIndex === rowIndex
-                      foreground: root.foreground
-                      fill: root.hoverFill
-                      fontFamily: root.fontFamily
-                      onHasCursorChanged: if (hasCursor) root.ensureCursorVisible(policyExperimentalRow)
-                      onHovered: root.setCursor(rowIndex)
-                      onActivated: root.setPolicySetting(modelData.key, !checked)
-                    }
-                  }
-                }
-
-                PanelSeparator {
-                  visible: root.availablePolicyCore.length > 0
-                    || root.availablePolicyExperimental.length > 0
-                  foreground: root.foreground
-                }
-
-                Column {
-                  width: parent.width
-                  spacing: Style.space(8)
-
-                  PanelSectionHeader {
-                    text: "MICROPHONE PRIVACY"
-                    foreground: root.foreground
-                    fontFamily: root.fontFamily
-                  }
-
-                  AudioPolicyToggleRow {
-                    id: captureNotificationRow
-                    width: parent.width
-                    definition: root.captureNotificationDefinition
-                    checked: root.captureNotifications
-                    enabled: root.audioControlSettingsWritable
-                      && !root.audioControlWritePending
-                    hasCursor: root.cursorActive && root.activeTab === 2
-                      && root.selectedIndex === root.captureNotificationIndex
-                    foreground: root.foreground
-                    fill: root.hoverFill
-                    fontFamily: root.fontFamily
-                    onHasCursorChanged: if (hasCursor)
-                      root.ensureCursorVisible(captureNotificationRow)
-                    onHovered: root.setCursor(root.captureNotificationIndex)
-                    onActivated: root.setCaptureNotifications(!root.captureNotifications)
-                  }
-                }
-
-                PanelSeparator {
-                  visible: root.availablePolicyVolumes.length > 0
-                  foreground: root.foreground
-                }
-
-                Column {
-                  visible: root.availablePolicyVolumes.length > 0
-                  width: parent.width
-                  spacing: Style.space(8)
-
-                  PanelSectionHeader {
-                    text: "STARTING VOLUMES"
-                    foreground: root.foreground
-                    fontFamily: root.fontFamily
-                  }
-
-                  Repeater {
-                    model: (root.visitedTabs & 4) ? root.availablePolicyVolumes : []
-
-                    AudioPolicyVolumeRow {
-                      id: policyVolumeRow
-                      required property var modelData
-                      required property int index
-                      readonly property int rowIndex: root.policyVolumeStartIndex + index
-                      width: parent.width
-                      definition: modelData
-                      wheelAdjustsSliders: root.wheelAdjustsSliders
-                      value: Number(Model.mapValue(root.policySettings, modelData.key, 0))
-                      enabled: root.policySettingsLoaded && !policy.busy
-                        && !root.policyMutationBlocked
-                      opacity: enabled ? 1 : 0.6
-                      hasCursor: root.cursorActive && root.activeTab === 2
-                        && root.selectedIndex === rowIndex
-                      foreground: root.foreground
-                      fill: root.hoverFill
-                      fontFamily: root.fontFamily
-                      onHasCursorChanged: if (hasCursor) root.ensureCursorVisible(policyVolumeRow)
-                      onHovered: root.setCursor(rowIndex)
-                      onCommitted: function(value) { root.setPolicySetting(modelData.key, value) }
-                    }
-                  }
-                }
-              }
-
-              Column {
-                visible: root.activeTab === 3
-                width: parent.width
-                spacing: Style.space(8)
-
-                Text {
-                  textFormat: Text.PlainText
-                  width: parent.width
-                  text: "Scenes snapshot defaults, device volume, microphone mute, balance, ports, and card profiles so you can restore the whole setup at once. Applying a scene unmutes captured outputs and restores saved microphone mute states."
-                  color: Qt.darker(root.foreground, 1.35)
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
-                  wrapMode: Text.WordWrap
-                }
-
-                CursorSurface {
-                  id: sceneSaveRow
-                  width: parent.width
-                  implicitHeight: sceneSaveContent.implicitHeight + Style.space(18)
-                  enabled: !root.sceneMutationBusy
-                  hasCursor: root.cursorActive && root.activeTab === 3 && root.selectedIndex === 0
-                  onHasCursorChanged: if (hasCursor) root.ensureCursorVisible(sceneSaveRow)
-                  foreground: root.foreground
-                  fill: root.hoverFill
-                  bordered: true
-
-                  // Declared beneath the content so the save button stays
-                  // clickable; clicks landing anywhere else still save.
-                  MouseArea {
-                    anchors.fill: parent
-                    enabled: !root.sceneMutationBusy
-                    hoverEnabled: true
-                    cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-                    onContainsMouseChanged: if (containsMouse) root.setCursor(0)
-                    onClicked: root.saveCurrentScene()
-                  }
-
-                  Row {
-                    id: sceneSaveContent
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    anchors.leftMargin: Style.space(12)
-                    anchors.rightMargin: Style.space(12)
-                    spacing: Style.space(10)
-
-                    Column {
-                      width: parent.width - sceneSaveAction.width - parent.spacing
-                      spacing: Style.space(3)
-
-                      Text {
-                        textFormat: Text.PlainText
-                        width: parent.width
-                        text: "Save current state as a new scene"
-                        color: root.foreground
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.font.body
-                        font.bold: true
-                        elide: Text.ElideRight
-                      }
-
-                      Text {
-                        textFormat: Text.PlainText
-                        width: parent.width
-                        text: root.sceneMutationBusy
-                          ? "Updating the audio scene…"
-                          : "Captures every connected device with its current settings."
-                        color: Qt.darker(root.foreground, 1.35)
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.font.caption
-                        elide: Text.ElideRight
-                      }
-                    }
-
-                    PanelActionButton {
-                      id: sceneSaveAction
-                      iconText: "󰆓"
-                      tooltipText: "Save current state as a new scene"
-                      foreground: root.foreground
-                      fontFamily: root.fontFamily
-                      bordered: true
-                      enabled: sceneSaveRow.enabled
-                      onClicked: root.saveCurrentScene()
-                    }
-                  }
-                }
-
-                Repeater {
-                  model: (root.visitedTabs & 8) ? root.audioScenes : []
-
-                  AudioSceneRow {
-                    id: sceneListRow
-                    required property var modelData
-                    required property int index
-                    width: parent.width
-                    sceneName: modelData ? String(modelData.name || "") : ""
-                    summary: Model.sceneSummary(modelData)
-                    actionEnabled: !root.sceneMutationBusy
-                    hasCursor: root.cursorActive && root.activeTab === 3
-                      && root.selectedIndex === 1 + sceneListRow.index
-                    onHasCursorChanged: if (hasCursor) root.ensureCursorVisible(sceneListRow)
-                    foreground: root.foreground
-                    fill: root.hoverFill
-                    urgent: root.urgent
-                    fontFamily: root.fontFamily
-                    onHovered: root.setCursor(1 + sceneListRow.index)
-                    onActivated: root.applySceneAt(sceneListRow.index)
-                    onDeleted: root.deleteSceneAt(sceneListRow.index)
-                  }
-                }
-
-                Text {
-                  textFormat: Text.PlainText
-                  visible: root.scenesLoaded && root.audioScenes.length === 0
-                  width: parent.width
-                  text: "No scenes saved yet. Capture the current setup to restore it later from here or from the quick mixer."
-                  color: Qt.darker(root.foreground, 1.35)
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
-                  wrapMode: Text.WordWrap
-                }
-
-                Text {
-                  textFormat: Text.PlainText
-                  visible: root.sceneStatus !== ""
-                  width: parent.width
-                  text: root.sceneStatus
-                  color: root.sceneStatusIsError ? root.urgent : root.foreground
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
-                  wrapMode: Text.WordWrap
-                }
-              }
-
-              Column {
-                visible: root.activeTab === 4
-                width: parent.width
-                spacing: Style.space(8)
-
-                PanelSectionHeader {
-                  text: "OUTPUT GROUPS"
-                  foreground: root.foreground
-                  fontFamily: root.fontFamily
-                }
-
-                Text {
-                  textFormat: Text.PlainText
-                  width: parent.width
-                  text: "Play through two or more connected outputs at once. Groups appear as one destination everywhere else in the mixer. Devices with separate clocks—especially Bluetooth—may drift slightly."
-                  color: Qt.darker(root.foreground, 1.35)
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
-                  wrapMode: Text.WordWrap
-                }
-
-                AudioOutputGroupCreateRow {
-                  id: outputGroupCreateRow
-                  width: parent.width
-                  groupName: root.newOutputGroupName
-                  selectedMembers: root.newOutputGroupMembers
-                  options: root.outputGroupMemberOptions
-                  busy: root.routingMutation
-                  hasCursor: root.cursorActive && root.activeTab === 4
-                    && root.selectedIndex === root.outputGroupCreateIndex
-                  onHasCursorChanged: if (hasCursor) root.ensureCursorVisible(outputGroupCreateRow)
-                  foreground: root.foreground
-                  fill: root.hoverFill
-                  fontFamily: root.fontFamily
-                  onNameEdited: function(value) { root.newOutputGroupName = value }
-                  onMembersEdited: function(values) { root.newOutputGroupMembers = values }
-                  onCreateRequested: root.createOutputGroup()
-                  onCursorRequested: root.setCursor(root.outputGroupCreateIndex)
-                  onMenuToggled: function(open) {
-                    root.updateProfileMenu(open)
-                    if (!open && window.visible) Qt.callLater(function() { keyCatcher.forceActiveFocus() })
-                  }
-                  onFocusExited: if (window.visible) Qt.callLater(function() { keyCatcher.forceActiveFocus() })
-                }
-
-                Repeater {
-                  id: outputGroupRepeater
-                  model: (root.visitedTabs & 16) ? root.outputGroups : []
-
-                  AudioOutputGroupRow {
-                    id: outputGroupDelegate
-                    required property var modelData
-                    required property int index
-                    width: parent.width
-                    groupName: modelData ? String(modelData.name || "") : ""
-                    groupId: modelData ? String(modelData.id || "") : ""
-                    members: modelData && modelData.members ? modelData.members : []
-                    memberLevels: rulesStore.outputGroupMemberLevels(modelData)
-                    options: rulesStore.memberOptionsFor(modelData)
-                    available: rulesStore.outputGroupAvailable(modelData)
-                    statusText: rulesStore.outputGroupStatusText(modelData)
-                    busy: root.routingMutation
-                    keyboardControl: root.routingControl
-                    memberVolumeBusy: root.audioMutationBusy || root.routingMutation
-                    volumeMaximum: root.outputOverdrive ? 1.5 : 1.0
-                    wheelAdjustsSliders: root.wheelAdjustsSliders
-                    hasCursor: root.cursorActive && root.activeTab === 4
-                      && root.selectedIndex === root.outputGroupStartIndex
-                        + outputGroupDelegate.index
-                    onHasCursorChanged: if (hasCursor) root.ensureCursorVisible(outputGroupDelegate)
-                    foreground: root.foreground
-                    fill: root.hoverFill
-                    urgent: root.urgent
-                    fontFamily: root.fontFamily
-                    onMembersChosen: function(values) {
-                      root.updateOutputGroup(outputGroupDelegate.modelData, values)
-                    }
-                    onMemberVolumeMoved: function(node, value) {
-                      root.setOutputGroupMemberVolume(node, value)
-                    }
-                    onDeleted: root.deleteOutputGroup(outputGroupDelegate.modelData)
-                    onCursorRequested: root.setCursor(
-                      root.outputGroupStartIndex + outputGroupDelegate.index)
-                    onMenuToggled: function(open) {
-                      root.updateProfileMenu(open)
-                      if (!open) Qt.callLater(function() { keyCatcher.forceActiveFocus() })
-                    }
-                  }
-                }
-
-                Text {
-                  textFormat: Text.PlainText
-                  visible: root.outputGroupStatus !== ""
-                    || outputGroupController.error !== ""
-                  width: parent.width
-                  text: root.outputGroupStatus !== "" ? root.outputGroupStatus
-                    : outputGroupController.error
-                  color: root.outputGroupStatus !== ""
-                    ? (root.outputGroupStatusIsError ? root.urgent : root.foreground)
-                    : root.urgent
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
-                  wrapMode: Text.WordWrap
-                }
-
-                PanelSectionHeader {
-                  text: "APPLICATION ROUTING"
-                  foreground: root.foreground
-                  fontFamily: root.fontFamily
-                }
-
-                Text {
-                  textFormat: Text.PlainText
-                  width: parent.width
-                  text: "Pin an application to a device and it is routed there every time it starts, whenever the device is present. Rules keep working while the application or device is offline."
-                  color: Qt.darker(root.foreground, 1.35)
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
-                  wrapMode: Text.WordWrap
-                }
-
-                CursorSurface {
-                  id: newRuleAppRow
-                  width: parent.width
-                  implicitHeight: Math.max(newAppLabels.implicitHeight, newAppDropdown.implicitHeight) + Style.space(18)
-                  hasCursor: root.cursorActive && root.activeTab === 4
-                    && root.selectedIndex === root.newRuleAppIndex
-                  onHasCursorChanged: if (hasCursor) root.ensureCursorVisible(newRuleAppRow)
-                  foreground: root.foreground
-                  fill: root.hoverFill
-                  bordered: true
-
-                  function toggleAppMenu() { if (newAppDropdown.enabled) newAppDropdown.toggle() }
-                  function closeAppMenu() { newAppDropdown.close() }
-
-                  Row {
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    anchors.leftMargin: Style.space(12)
-                    anchors.rightMargin: Style.space(12)
-                    spacing: Style.space(16)
-
-                    Column {
-                      id: newAppLabels
-                      width: Math.max(Style.space(180), parent.width * 0.4)
-                      anchors.verticalCenter: parent.verticalCenter
-                      spacing: Style.space(3)
-
-                      Text {
-                        textFormat: Text.PlainText
-                        width: parent.width
-                        text: "Pin application"
-                        color: root.foreground
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.font.body
-                        font.bold: true
-                        elide: Text.ElideRight
-                      }
-
-                      Text {
-                        textFormat: Text.PlainText
-                        width: parent.width
-                        text: root.newRuleApp !== "" ? root.newRuleApp : "Pick a running application"
-                        color: Qt.darker(root.foreground, 1.35)
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.font.caption
-                        elide: Text.ElideRight
-                      }
-                    }
-
-                    AudioDropdown {
-                      id: newAppDropdown
-                      triggerLabel: "Choose an application"
-                      width: parent.width - newAppLabels.width - parent.spacing
-                      showLabel: false
-                      popupDirection: "down"
-                      value: root.newRuleApp
-                      options: {
-                        var arr = []
-                        for (var i = 0; i < root.newRuleAppOptions.length; i++)
-                          arr.push({ value: root.newRuleAppOptions[i], label: root.newRuleAppOptions[i] })
-                        return arr
-                      }
-                      hasCursor: newRuleAppRow.hasCursor
-                      enabled: root.newRuleAppOptions.length > 0
-                      opacity: enabled ? 1 : 0.6
-                      foreground: root.foreground
-                      fontFamily: root.fontFamily
-                      anchors.verticalCenter: parent.verticalCenter
-
-                      onHovered: function(on) { if (on) root.setCursor(root.newRuleAppIndex) }
-                      onChanged: function(value) { root.newRuleApp = value }
-                      onPopupOpenChanged: {
-                        root.updateProfileMenu(popupOpen)
-                        if (!popupOpen) Qt.callLater(function() { keyCatcher.forceActiveFocus() })
-                      }
-                    }
-                  }
-
-                  MouseArea {
-                    anchors.fill: parent
-                    acceptedButtons: Qt.NoButton
-                    hoverEnabled: true
-                    onContainsMouseChanged: if (containsMouse) root.setCursor(root.newRuleAppIndex)
-                  }
-                }
-
-                CursorSurface {
-                  id: newRuleDeviceRow
-                  width: parent.width
-                  implicitHeight: Math.max(newDeviceLabels.implicitHeight, newDeviceDropdown.implicitHeight) + Style.space(18)
-                  hasCursor: root.cursorActive && root.activeTab === 4
-                    && root.selectedIndex === root.newRuleDeviceIndex
-                  onHasCursorChanged: if (hasCursor) root.ensureCursorVisible(newRuleDeviceRow)
-                  foreground: root.foreground
-                  fill: root.hoverFill
-                  bordered: true
-
-                  function toggleDeviceMenu() { if (newDeviceDropdown.enabled) newDeviceDropdown.toggle() }
-                  function closeDeviceMenu() { newDeviceDropdown.close() }
-
-                  Row {
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    anchors.leftMargin: Style.space(12)
-                    anchors.rightMargin: Style.space(12)
-                    spacing: Style.space(16)
-
-                    Column {
-                      id: newDeviceLabels
-                      width: Math.max(Style.space(180), parent.width * 0.4)
-                      anchors.verticalCenter: parent.verticalCenter
-                      spacing: Style.space(3)
-
-                      Text {
-                        textFormat: Text.PlainText
-                        width: parent.width
-                        text: "Route it to"
-                        color: root.foreground
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.font.body
-                        font.bold: true
-                        elide: Text.ElideRight
-                      }
-
-                      Text {
-                        textFormat: Text.PlainText
-                        width: parent.width
-                        text: "Outputs pin playback, inputs pin recording."
-                        color: Qt.darker(root.foreground, 1.35)
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.font.caption
-                        elide: Text.ElideRight
-                      }
-                    }
-
-                    AudioDropdown {
-                      id: newDeviceDropdown
-                      triggerLabel: "Choose a device"
-                      width: parent.width - newDeviceLabels.width - parent.spacing
-                      showLabel: false
-                      popupDirection: "down"
-                      value: ""
-                      options: rulesStore.targetOptions
-                      hasCursor: newRuleDeviceRow.hasCursor
-                      enabled: root.newRuleApp !== "" && !root.routingMutation
-                      opacity: enabled ? 1 : 0.6
-                      foreground: root.foreground
-                      fontFamily: root.fontFamily
-                      anchors.verticalCenter: parent.verticalCenter
-
-                      onHovered: function(on) { if (on) root.setCursor(root.newRuleDeviceIndex) }
-                      onChanged: function(value) {
-                        if (value === "") return
-                        var direction = rulesStore.directionForTarget(value)
-                        var app = root.newRuleApp
-                        root.pendingRuleAppMessage = "Pinned '" + app + "'"
-                        if (direction === "" || !root.runRuleWrite(
-                            ["set-app", app, direction, value])) {
-                          root.pendingRuleAppMessage = ""
-                          return
-                        }
-                        root.newRuleApp = ""
-                      }
-                      onPopupOpenChanged: {
-                        root.updateProfileMenu(popupOpen)
-                        if (!popupOpen) Qt.callLater(function() { keyCatcher.forceActiveFocus() })
-                      }
-                    }
-                  }
-
-                  MouseArea {
-                    anchors.fill: parent
-                    acceptedButtons: Qt.NoButton
-                    hoverEnabled: true
-                    onContainsMouseChanged: if (containsMouse) root.setCursor(root.newRuleDeviceIndex)
-                  }
-                }
-
-                Repeater {
-                  id: routingRuleRepeater
-                  model: (root.visitedTabs & 16) ? root.audioRules.appRules : []
-
-                  AudioAppRuleRow {
-                    id: routingRuleDelegate
-                    required property var modelData
-                    required property int index
-                    width: parent.width
-                    appLabel: modelData ? String(modelData.app || "") : ""
-                    direction: modelData ? String(modelData.direction || "playback") : "playback"
-                    targetLabel: root.ruleDeviceLabel(modelData ? String(modelData.target || "") : "")
-                    targetAvailable: root.ruleTargetLive(modelData ? String(modelData.target || "") : "")
-                    currentValue: modelData ? String(modelData.target || "") : ""
-                    options: routingRuleDelegate.direction === "recording"
-                      ? root.recordingRuleTargetOptions(routingRuleDelegate.currentValue)
-                      : root.ruleTargetOptions(routingRuleDelegate.currentValue)
-                    menuEnabled: !root.routingMutation
-                    keyboardControl: root.routingControl
-                    hasCursor: root.cursorActive && root.activeTab === 4
-                      && root.selectedIndex === root.routingRuleStartIndex
-                        + routingRuleDelegate.index
-                    onHasCursorChanged: if (hasCursor) root.ensureCursorVisible(routingRuleDelegate)
-                    foreground: root.foreground
-                    fill: root.hoverFill
-                    urgent: root.urgent
-                    fontFamily: root.fontFamily
-                    onCursorRequested: root.setCursor(
-                      root.routingRuleStartIndex + routingRuleDelegate.index)
-                    onMenuToggled: function(open) {
-                      root.updateProfileMenu(open)
-                      if (!open) Qt.callLater(function() { keyCatcher.forceActiveFocus() })
-                    }
-                    onTargetChosen: function(value) {
-                      root.changeAppRuleTarget(
-                        routingRuleDelegate.modelData.app,
-                        routingRuleDelegate.modelData.direction,
-                        value)
-                    }
-                    onDeleted: root.deleteAppRule(
-                      routingRuleDelegate.modelData.app,
-                      routingRuleDelegate.modelData.direction)
-                  }
-                }
-
-                PanelSectionHeader {
-                  text: "MANAGE DEVICES"
-                  foreground: root.foreground
-                  fontFamily: root.fontFamily
-                }
-
-                Text {
-                  textFormat: Text.PlainText
-                  width: parent.width
-                  text: "Give a device a custom name, favorite it to sort it first, or hide it from mixer device lists."
-                  color: Qt.darker(root.foreground, 1.35)
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
-                  wrapMode: Text.WordWrap
-                }
-
-                Repeater {
-                  id: managedDeviceRepeater
-                  model: (root.visitedTabs & 16) ? root.managedDevices : []
-
-                  AudioDevicePrefRow {
-                    id: managedDeviceDelegate
-                    required property var modelData
-                    required property int index
-                    width: parent.width
-                    deviceName: modelData ? String(modelData.name || "") : ""
-                    title: modelData ? String(modelData.title || "") : ""
-                    favorite: modelData ? modelData.favorite === true : false
-                    hidden: modelData ? modelData.hidden === true : false
-                    editingAlias: root.aliasEditingDevice === managedDeviceDelegate.deviceName
-                      && managedDeviceDelegate.deviceName !== ""
-                    aliasValue: {
-                      var alias = root.deviceAliasFor(managedDeviceDelegate.deviceName)
-                      return alias !== "" ? alias : managedDeviceDelegate.title
-                    }
-                    busy: root.routingMutation
-                    keyboardControl: root.routingControl
-                    hasCursor: root.cursorActive && root.activeTab === 4
-                      && root.selectedIndex === root.managedDeviceStartIndex
-                        + managedDeviceDelegate.index
-                    onHasCursorChanged: if (hasCursor) root.ensureCursorVisible(managedDeviceDelegate)
-                    foreground: root.foreground
-                    fill: root.hoverFill
-                    urgent: root.urgent
-                    fontFamily: root.fontFamily
-                    onCursorRequested: root.setCursor(
-                      root.managedDeviceStartIndex + managedDeviceDelegate.index)
-                    onAliasEditStarted: root.aliasEditingDevice = managedDeviceDelegate.deviceName
-                    onAliasCommitted: function(text) {
-                      root.commitAliasEdit(managedDeviceDelegate.deviceName, text)
-                    }
-                    onAliasCancelled: root.cancelAliasEdit()
-                    onFavoriteToggled: root.toggleDeviceFavorite(
-                      managedDeviceDelegate.deviceName, managedDeviceDelegate.favorite)
-                    onHiddenToggled: root.toggleDeviceHidden(
-                      managedDeviceDelegate.deviceName, managedDeviceDelegate.hidden)
-                  }
-                }
-
-                Text {
-                  textFormat: Text.PlainText
-                  visible: root.routingStatus !== "" || rulesStore.error !== ""
-                  width: parent.width
-                  text: root.routingStatus !== "" ? root.routingStatus : rulesStore.error
-                  color: root.routingStatus !== ""
-                    ? (root.routingStatusIsError ? root.urgent : root.foreground)
-                    : root.urgent
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
-                  wrapMode: Text.WordWrap
-                }
-              }
-
-              AudioDiagnosticsView {
-                id: diagnosticsView
-                visible: root.activeTab === 5
-                width: parent.width
-                controller: diagnostics
-                tabActive: root.activeTab === 5
-                cursorActive: root.cursorActive
-                selectedIndex: root.selectedIndex
-                foreground: root.foreground
-                urgent: root.urgent
-                fill: root.hoverFill
-                fontFamily: root.fontFamily
-                onCursorRequested: function(index) { root.setCursor(index) }
-                onEnsureVisible: function(item) { root.ensureCursorVisible(item) }
-                onRecoveryRequested: root.requestRecovery()
-              }
-
-              Column {
-                width: parent.width
-                spacing: Style.space(12)
-
-                Text {
-                  textFormat: Text.PlainText
-                  visible: !root.profilesLoaded
-                    && ((root.activeTab === 0 && root.deviceCards.length === 0)
-                      || (root.activeTab === 1 && root.bluetoothCards.length === 0))
-                  text: "Loading device profiles…"
-                  color: Qt.darker(root.foreground, 1.35)
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
-                }
-
-                Text {
-                  textFormat: Text.PlainText
-                  visible: root.profilesLoaded
-                    && ((root.activeTab === 0 && root.deviceCards.length === 0)
-                      || (root.activeTab === 1 && root.bluetoothCards.length === 0))
-                  text: root.activeTab === 0
-                    ? "No configurable audio devices found"
-                    : "No Bluetooth audio device connected"
-                  color: Qt.darker(root.foreground, 1.35)
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
-                }
-
-                Column {
-                  visible: root.activeTab === 1 && root.bluetoothCards.length > 0
-                  width: parent.width
-                  spacing: Style.space(12)
-
-                  PanelSectionHeader {
-                    text: "BLUETOOTH CODECS"
-                    foreground: root.foreground
-                    fontFamily: root.fontFamily
-                  }
-
-                  Repeater {
-                    id: bluetoothProfileRepeater
-                    model: (root.visitedTabs & 2) ? root.bluetoothCards : []
-
-                    AudioProfileRow {
-                      id: bluetoothProfileDelegate
-                      required property var modelData
-                      required property int index
-                      width: parent.width
-                      card: modelData
-                      rowIndex: 2 + index
-                      hasCursor: root.cursorActive && root.activeTab === 1
-                        && root.selectedIndex === bluetoothProfileDelegate.rowIndex
-                      onHasCursorChanged: if (hasCursor) root.ensureCursorVisible(bluetoothProfileDelegate)
-                      foreground: root.foreground
-                      fill: root.hoverFill
-                      fontFamily: root.fontFamily
-                      currentProfile: root.selectedAudioProfile(bluetoothProfileDelegate.card)
-                      options: root.profileOptions(bluetoothProfileDelegate.card)
+                      title: modelData.label
+                      subtitle: modelData.direction === "output"
+                        ? AudioI18n.t("devices.port.output", "Output port")
+                        : AudioI18n.t("devices.port.input", "Input port")
+                      value: String(modelData.activePort || "")
+                      options: modelData.ports
                       menuEnabled: !root.audioMutationBusy
-                      onCursorRequested: root.setCursor(bluetoothProfileDelegate.rowIndex)
-                      onProfileSelected: function(profile) {
-                        root.setAudioProfile(bluetoothProfileDelegate.card, profile)
-                      }
-                      onMenuToggled: function(open) {
-                        root.updateProfileMenu(open)
-                        if (!open) Qt.callLater(function() { keyCatcher.forceActiveFocus() })
-                      }
+                      onSelected: v => root.setAudioPort(modelData, v)
                     }
                   }
                 }
-
-                Column {
-                  visible: root.activeTab === 0 && root.deviceCards.length > 0
-                  width: parent.width
-                  spacing: Style.space(12)
-
-                  PanelSectionHeader {
-                    text: "DEVICE PROFILES"
-                    foreground: root.foreground
-                    fontFamily: root.fontFamily
-                  }
-
+                ProfileSection {
+                  title: AudioI18n.t("devices.section.profiles", "DEVICE PROFILES")
+                  emptyText: AudioI18n.t("devices.profilesEmpty", "No configurable audio devices found")
+                  bluetooth: false
+                  active: (root.visitedTabs & 1) !== 0
+                }
+                AudioSection {
+                  separator: true
+                  title: AudioI18n.t("devices.section.mixerControls", "MIXER CONTROLS")
                   Repeater {
-                    id: deviceProfileRepeater
-                    model: (root.visitedTabs & 1) ? root.deviceCards : []
-
-                    AudioProfileRow {
-                      id: deviceProfileDelegate
+                    model: [
+                      { key: "compactDevices", title: AudioI18n.t("devices.compactDevices.title", "Compact device lists"),
+                        desc: AudioI18n.t("devices.compactDevices.desc", "Show only the current output and microphone in the quick mixer; select one to choose another device.") },
+                      { key: "wheelAdjustsSliders", title: AudioI18n.t("devices.wheelSliders.title", "Adjust sliders with the scroll wheel"),
+                        desc: AudioI18n.t("devices.wheelSliders.desc", "Turn this off to scroll the mixer when the pointer is over a slider.") }
+                    ]
+                    delegate: SettingToggle {
                       required property var modelData
-                      required property int index
-                      width: parent.width
-                      card: modelData
-                      rowIndex: root.deviceProfileStartIndex + index
-                      hasCursor: root.cursorActive && root.activeTab === 0
-                        && root.selectedIndex === deviceProfileDelegate.rowIndex
-                      onHasCursorChanged: if (hasCursor) root.ensureCursorVisible(deviceProfileDelegate)
-                      foreground: root.foreground
-                      fill: root.hoverFill
-                      fontFamily: root.fontFamily
-                      currentProfile: root.selectedAudioProfile(deviceProfileDelegate.card)
-                      options: root.profileOptions(deviceProfileDelegate.card)
-                      menuEnabled: !root.audioMutationBusy
-                      onCursorRequested: root.setCursor(deviceProfileDelegate.rowIndex)
-                      onProfileSelected: function(profile) {
-                        root.setAudioProfile(deviceProfileDelegate.card, profile)
-                      }
-                      onMenuToggled: function(open) {
-                        root.updateProfileMenu(open)
-                        if (!open) Qt.callLater(function() { keyCatcher.forceActiveFocus() })
-                      }
+                      settingKey: modelData.key
+                      title: modelData.title
+                      description: modelData.desc
+                      checked: modelData.key === "compactDevices" ? (!!root.service && root.service.compactDevices) : root.wheelAdjustsSliders
                     }
                   }
                 }
-
-                PanelSeparator {
-                  visible: root.activeTab === 0
-                  foreground: root.foreground
-                }
-
-                Column {
-                  visible: root.activeTab === 0
-                  width: parent.width
-                  spacing: Style.space(8)
-
-                  PanelSectionHeader {
-                    text: "MIXER CONTROLS"
-                    foreground: root.foreground
-                    fontFamily: root.fontFamily
-                  }
-
-                  AudioPolicyToggleRow {
-                    id: compactDevicesRow
-                    width: parent.width
-                    definition: root.compactDevicesDefinition
-                    checked: root.compactDevices
-                    enabled: root.audioControlSettingsWritable
-                      && !root.audioControlWritePending
-                    hasCursor: root.cursorActive && root.activeTab === 0
-                      && root.selectedIndex === root.compactDevicesIndex
-                    foreground: root.foreground
-                    fill: root.hoverFill
-                    fontFamily: root.fontFamily
-                    onHasCursorChanged: if (hasCursor)
-                      root.ensureCursorVisible(compactDevicesRow)
-                    onHovered: root.setCursor(root.compactDevicesIndex)
-                    onActivated: root.setCompactDevices(!root.compactDevices)
-                  }
-
-                  AudioPolicyToggleRow {
-                    id: wheelAdjustsSlidersRow
-                    width: parent.width
-                    definition: root.wheelAdjustsSlidersDefinition
-                    checked: root.wheelAdjustsSliders
-                    enabled: root.audioControlSettingsWritable
-                      && !root.audioControlWritePending
-                    hasCursor: root.cursorActive && root.activeTab === 0
-                      && root.selectedIndex === root.wheelAdjustsSlidersIndex
-                    foreground: root.foreground
-                    fill: root.hoverFill
-                    fontFamily: root.fontFamily
-                    onHasCursorChanged: if (hasCursor)
-                      root.ensureCursorVisible(wheelAdjustsSlidersRow)
-                    onHovered: root.setCursor(root.wheelAdjustsSlidersIndex)
-                    onActivated: root.setAudioControlSetting("wheelAdjustsSliders", !root.wheelAdjustsSliders)
-                  }
-                }
-
-                PanelSeparator {
-                  visible: root.activeTab === 0
-                    && (root.outputBalanceAvailable || root.inputBalanceAvailable)
-                  foreground: root.foreground
-                }
-
-                Column {
-                  visible: root.activeTab === 0
-                    && (root.outputBalanceAvailable || root.inputBalanceAvailable)
-                  width: parent.width
-                  spacing: Style.space(8)
-
-                  PanelSectionHeader {
-                    text: "CHANNEL BALANCE"
-                    foreground: root.foreground
-                    fontFamily: root.fontFamily
-                  }
-
-                  AudioBalanceRow {
-                    id: outputBalanceRow
-                    wheelAdjustsSliders: root.wheelAdjustsSliders
-                    visible: root.outputBalanceAvailable
-                    node: root.outputDevice
-                    label: "Output"
-                    rowIndex: root.outputBalanceIndex
-                    deviceLabel: root.nodeLabel(root.outputDevice)
-                    balanceValue: root.balanceFor(root.outputDevice)
-                    enabled: !root.audioMutationBusy
-                    foreground: root.foreground
-                    fill: root.hoverFill
-                    fontFamily: root.fontFamily
-                    hasCursor: root.cursorActive && root.activeTab === 0
-                      && root.selectedIndex === root.outputBalanceIndex
-                    onHasCursorChanged: if (hasCursor) root.ensureCursorVisible(outputBalanceRow)
-                    onCursorRequested: root.setCursor(outputBalanceRow.rowIndex)
-                    onBalanceMoved: function(value) { root.setBalance(root.outputDevice, value) }
-                  }
-
-                  AudioBalanceRow {
-                    id: inputBalanceRow
-                    wheelAdjustsSliders: root.wheelAdjustsSliders
-                    visible: root.inputBalanceAvailable
-                    node: root.inputDevice
-                    label: "Input"
-                    rowIndex: root.inputBalanceIndex
-                    deviceLabel: root.nodeLabel(root.inputDevice)
-                    balanceValue: root.balanceFor(root.inputDevice)
-                    enabled: !root.audioMutationBusy
-                    foreground: root.foreground
-                    fill: root.hoverFill
-                    fontFamily: root.fontFamily
-                    hasCursor: root.cursorActive && root.activeTab === 0
-                      && root.selectedIndex === root.inputBalanceIndex
-                    onHasCursorChanged: if (hasCursor) root.ensureCursorVisible(inputBalanceRow)
-                    onCursorRequested: root.setCursor(inputBalanceRow.rowIndex)
-                    onBalanceMoved: function(value) { root.setBalance(root.inputDevice, value) }
-                  }
-                }
-
-                PanelSeparator {
-                  visible: root.activeTab === 0 && !!root.inputDevice
-                  foreground: root.foreground
-                }
-
-                Column {
-                  visible: root.activeTab === 0 && !!root.inputDevice
-                  width: parent.width
-                  spacing: Style.space(8)
-
-                  PanelSectionHeader {
-                    text: "MICROPHONE TEST"
-                    foreground: root.foreground
-                    fontFamily: root.fontFamily
-                  }
-
-                  MicrophoneTestRow {
-                    id: microphoneTestRow
-                    width: parent.width
-                    deviceLabel: root.nodeLabel(root.inputDevice)
-                    testState: microphoneTest.testState
-                    secondsRemaining: microphoneTest.secondsRemaining
-                    level: microphoneTest.level
-                    microphoneMuted: root.inputDeviceMuted
-                    error: microphoneTest.error
-                    enabled: !profileSetPending && !portSetPending
-                      && !sceneController.busy && !policy.writing
-                      && !root.diagnosticsMutationBusy
-                    hasCursor: root.cursorActive && root.activeTab === 0
-                      && root.selectedIndex === root.microphoneTestIndex
-                    foreground: root.foreground
-                    fill: root.hoverFill
-                    urgent: root.urgent
-                    fontFamily: root.fontFamily
-                    onHasCursorChanged: if (hasCursor) root.ensureCursorVisible(microphoneTestRow)
-                    onHovered: root.setCursor(root.microphoneTestIndex)
-                    onPrimaryActivated: microphoneTest.activate()
-                    onDiscarded: microphoneTest.discard()
-                  }
-                }
-
-                PanelSeparator {
-                  visible: root.activeTab === 0 && pcm.devices.length > 0
-                  foreground: root.foreground
-                }
-
-                Column {
-                  visible: root.activeTab === 0 && pcm.devices.length > 0
-                  width: parent.width
-                  spacing: Style.space(8)
-
-                  PanelSectionHeader {
-                    text: "HARDWARE PCM FORMAT"
-                    foreground: root.foreground
-                    fontFamily: root.fontFamily
-                  }
-
-                  Text {
-                    textFormat: Text.PlainText
-                    width: parent.width
-                    text: "Select Auto to use WirePlumber’s defaults. Changing a format restarts WirePlumber and may briefly interrupt audio."
-                    color: Qt.darker(root.foreground, 1.35)
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.caption
-                    wrapMode: Text.WordWrap
-                  }
-
+                AudioSection {
+                  visible: root.outputBal.available || root.inputBal.available
+                  separator: true
+                  title: AudioI18n.t("devices.section.balance", "CHANNEL BALANCE")
                   Repeater {
-                    id: pcmRepeater
+                    model: ["devices.balance.output", "devices.balance.input"]
+                    delegate: NavSlider {
+                      required property string modelData
+                      required property int index
+                      readonly property var bal: index === 0 ? root.outputBal : root.inputBal
+                      readonly property var dev: index === 0 ? root.outputDevice : root.inputDevice
+                      visible: bal.available
+                      balanceMode: true
+                      title: AudioI18n.tf(modelData, rulesStore.nodeLabel(dev))
+                      value: bal.value
+                      enabled: !root.audioMutationBusy
+                      onCommitted: v => root.setBalance(dev, v)
+                    }
+                  }
+                }
+                AudioSection {
+                  visible: !!root.inputDevice
+                  separator: true
+                  title: AudioI18n.t("devices.section.micTest", "MICROPHONE TEST")
+                  NavAction {
+                    title: AudioI18n.tf("devices.micTest.title", rulesStore.nodeLabel(root.inputDevice))
+                    description: microphoneTest.description
+                    urgentDescription: microphoneTest.error !== ""
+                    icon: microphoneTest.icon
+                    actionTooltip: microphoneTest.actionTooltip
+                    secondaryIcon: microphoneTest.readyClip && !microphoneTest.running ? "󰆴" : ""
+                    secondaryTooltip: AudioI18n.t("devices.micTest.discardTooltip", "Discard microphone test")
+                    secondaryUrgent: true
+                    enabled: !sceneController.busy && !profileSetPending && !portSetPending && !policy.writing && !root.diagActive
+                    actionEnabled: microphoneTest.canAct
+                    meterLevel: microphoneTest.level
+                    meterDim: microphoneTest.microphoneMuted
+                    onActivated: microphoneTest.activate()
+                    onSecondaryActivated: microphoneTest.discard()
+                  }
+                }
+                AudioSection {
+                  visible: pcm.devices.length > 0
+                  separator: true
+                  title: AudioI18n.t("devices.section.pcm", "HARDWARE PCM FORMAT")
+                  description: AudioI18n.t("devices.pcm.desc", "Select Auto to use WirePlumber’s defaults. Changing a format restarts WirePlumber and may briefly interrupt audio.")
+                  Repeater {
                     model: (root.visitedTabs & 1) ? pcm.devices : []
-
-                    AudioPortRow {
-                      id: pcmRow
+                    delegate: NavDropdown {
                       required property var modelData
-                      required property int index
                       readonly property var mode: pcm.modeFor(modelData)
                       readonly property bool resetPending: pcm.resetPending(modelData)
-                      width: parent.width
-                      port: ({label: modelData.label, activePort: pcm.modeKey(mode), ports: pcm.options(modelData)})
-                      detail: resetPending ? "Auto reset pending" : !modelData.identity ? "Disconnected"
-                        : (modelData.direction === "input" ? "Input PCM format" : "Output PCM format")
-                      canReset: mode !== null || resetPending
-                      resetLabel: resetPending ? "Retry" : "Reset"
-                      rowIndex: root.pcmStartIndex + index
+                      title: modelData.label
+                      subtitle: resetPending ? AudioI18n.t("pcm.autoResetPending", "Auto reset pending")
+                        : !modelData.identity ? AudioI18n.t("pcm.disconnected", "Disconnected")
+                        : (modelData.direction === "input"
+                          ? AudioI18n.t("pcm.inputFormat", "Input PCM format")
+                          : AudioI18n.t("pcm.outputFormat", "Output PCM format"))
+                      value: pcm.modeKey(mode)
+                      options: pcm.options(modelData)
+                      resetVisible: mode !== null || resetPending
+                      resetLabel: resetPending ? AudioI18n.t("common.retry", "Retry") : AudioI18n.t("common.reset", "Reset")
                       menuEnabled: !root.audioMutationBusy && !pcm.loading
-                      foreground: root.foreground
-                      fill: root.hoverFill
-                      fontFamily: root.fontFamily
-                      hasCursor: root.cursorActive && root.activeTab === 0
-                        && root.selectedIndex === rowIndex
-                      onHasCursorChanged: if (hasCursor) root.ensureCursorVisible(pcmRow)
-                      onCursorRequested: root.setCursor(rowIndex)
-                      onMenuToggled: function(open) {
-                        root.updateProfileMenu(open)
-                        if (!open && window.visible) Qt.callLater(function() { keyCatcher.forceActiveFocus() })
-                      }
-                      onPortSelected: function(value) { pcm.choose(modelData, value) }
+                      onSelected: v => pcm.choose(modelData, v)
                       onResetRequested: pcm.choose(modelData, "auto")
                     }
                   }
                 }
-
-                Text {
-                  textFormat: Text.PlainText
-                  visible: root.activeTab === 0 && pcm.status !== ""
-                  width: parent.width
+                AudioNote {
                   text: pcm.status
-                  color: pcm.statusIsError ? root.urgent : root.foreground
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
-                  wrapMode: Text.WordWrap
+                  isError: true
+                  urgent: pcm.statusIsError
                 }
+              }
 
-                Text {
-                  textFormat: Text.PlainText
-                  visible: root.error !== ""
-                  width: parent.width
-                  text: root.error
-                  color: root.urgent
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
-                  wrapMode: Text.WordWrap
+              TabPage {
+                tab: 1
+                AudioSection {
+                  title: AudioI18n.t("bluetooth.section.policy", "BLUETOOTH POLICY")
+                  NavAction {
+                    toggle: true
+                    title: AudioI18n.t("bluetooth.autoHeadset.title", "Automatic headset mode")
+                    description: AudioI18n.t("bluetooth.autoHeadset.desc", "Switch to headset mode when an application records.")
+                    checked: root.bluetoothAutoSwitch
+                    busy: policy.busy
+                    enabled: root.canSetPolicy("bluetooth.autoswitch-to-headset-profile")
+                    onActivated: root.setBluetoothAutoSwitch(!root.bluetoothAutoSwitch)
+                  }
+                  NavDropdown {
+                    title: AudioI18n.t("bluetooth.profilePref.title", "Profile preference")
+                    subtitle: AudioI18n.t("bluetooth.profilePref.subtitle", "Automatic profile selection")
+                    value: root.bluetoothProfilePreference
+                    options: [
+                      { value: "quality", label: AudioI18n.t("bluetooth.profilePref.quality", "Prefer quality") },
+                      { value: "latency", label: AudioI18n.t("bluetooth.profilePref.latency", "Prefer lower latency") }
+                    ]
+                    menuEnabled: root.canSetPolicy("bluetooth.profile-preference")
+                    onSelected: v => root.setBluetoothProfilePreference(v)
+                  }
                 }
+                ProfileSection {
+                  title: AudioI18n.t("bluetooth.section.codecs", "BLUETOOTH CODECS")
+                  emptyText: AudioI18n.t("bluetooth.empty", "No Bluetooth audio device connected")
+                  bluetooth: true
+                  active: (root.visitedTabs & 2) !== 0
+                }
+              }
+
+              TabPage {
+                tab: 2
+                AudioNote {
+                  readonly property bool anyPolicy: root.hasPolicyToggles || policy.availableVolumes.length > 0
+                  visible: !policy.loaded || anyPolicy || policy.error === ""
+                  text: !policy.loaded ? AudioI18n.t("policy.loading", "Loading audio safety policies…")
+                    : !anyPolicy ? AudioI18n.t("policy.unsupported", "This WirePlumber version does not expose the supported policy controls.")
+                    : AudioI18n.t("policy.note", "WirePlumber policies apply system-wide and are saved immediately. Unsupported controls are hidden automatically.")
+                }
+                Repeater {
+                  model: [
+                    AudioI18n.t("policy.section.safety", "SAFETY & ACCESSIBILITY"),
+                    AudioI18n.t("policy.section.experimental", "EXPERIMENTAL")
+                  ]
+                  delegate: AudioSection {
+                    required property string modelData
+                    required property int index
+                    visible: (index === 0 ? policy.availableCore : policy.availableExperimental).length > 0
+                    separator: index === 1 && policy.availableCore.length > 0
+                    title: modelData
+                    Repeater {
+                      model: (root.visitedTabs & 4) ? (index === 0 ? policy.coreDefinitions : policy.experimentalDefinitions) : []
+                      delegate: NavAction {
+                        required property var modelData
+                        visible: Model.hasOwn(policy.settings, modelData.key)
+                        toggle: true
+                        definition: modelData
+                        checked: Model.mapValue(policy.settings, modelData.key, false) === true
+                        busy: policy.busy && policy.pendingKey === modelData.key
+                        enabled: root.canSetPolicy("")
+                        opacity: enabled ? 1 : 0.6
+                        onActivated: root.setPolicySetting(modelData.key, !checked)
+                      }
+                    }
+                  }
+                }
+                AudioSection {
+                  separator: root.hasPolicyToggles
+                  title: AudioI18n.t("policy.section.micPrivacy", "MICROPHONE PRIVACY")
+                  SettingToggle {
+                    settingKey: "captureNotifications"
+                    title: AudioI18n.t("policy.captureNotifications.title", "Capture-start notifications")
+                    description: AudioI18n.t("policy.captureNotifications.desc", "Notify when a new application begins using the microphone. Respects Do Not Disturb and ignores existing captures at shell startup.")
+                    checked: !root.service || root.service.captureNotifications
+                  }
+                }
+                AudioSection {
+                  visible: policy.availableVolumes.length > 0
+                  separator: true
+                  title: AudioI18n.t("policy.section.startingVolumes", "STARTING VOLUMES")
+                  Repeater {
+                    model: (root.visitedTabs & 4) ? policy.volumeDefinitions : []
+                    delegate: NavSlider {
+                      required property var modelData
+                      visible: Model.hasOwn(policy.settings, modelData.key)
+                      title: modelData.label
+                      subtitle: modelData.description
+                      value: Number(Model.mapValue(policy.settings, modelData.key, 0))
+                      enabled: root.canSetPolicy("")
+                      opacity: enabled ? 1 : 0.6
+                      onCommitted: v => root.setPolicySetting(modelData.key, v)
+                    }
+                  }
+                }
+              }
+
+              TabPage {
+                tab: 3
+                spacing: Style.space(8)
+                AudioNote { text: AudioI18n.t("scenes.note", "Scenes snapshot defaults, device volume, microphone mute, balance, ports, and card profiles so you can restore the whole setup at once. Applying a scene unmutes captured outputs and restores saved microphone mute states.") }
+                NavAction {
+                  title: AudioI18n.t("scenes.save.title", "Save current state as a new scene")
+                  description: root.sceneMutationBusy ? AudioI18n.t("scenes.updating", "Updating the audio scene…")
+                    : AudioI18n.t("scenes.save.desc", "Captures every connected device with its current settings.")
+                  icon: "󰆓"
+                  actionEnabled: !root.sceneMutationBusy
+                  rowClickable: true
+                  onActivated: root.saveCurrentScene()
+                }
+                Repeater {
+                  model: (root.visitedTabs & 8) ? root.audioScenes : []
+                  delegate: NavAction {
+                    required property var modelData
+                    required property int index
+                    title: String(modelData.name || "")
+                    description: !root.sceneMutationBusy
+                      ? (Model.sceneSummary(modelData, AudioI18n) || AudioI18n.t("scenes.applyFallback", "Apply this scene to every saved device."))
+                      : AudioI18n.t("scenes.finishing", "Finishing the current scene operation…")
+                    icon: "󰐊"
+                    actionTooltip: AudioI18n.t("scenes.applyTooltip", "Apply scene")
+                    secondaryIcon: "󰆴"
+                    secondaryTooltip: AudioI18n.t("scenes.deleteTooltip", "Delete scene")
+                    secondaryUrgent: true
+                    actionEnabled: !root.sceneMutationBusy
+                    rowClickable: true
+                    onActivated: root.runScene(index, s => sceneController.apply(s))
+                    onSecondaryActivated: root.deleteSceneAt(index)
+                  }
+                }
+                AudioNote {
+                  visible: !!root.service && root.service.scenesLoaded && root.audioScenes.length === 0
+                  text: AudioI18n.t("scenes.empty", "No scenes saved yet. Capture the current setup to restore it later from here or from the quick mixer.")
+                }
+                ToastNote { kind: "scene" }
+              }
+
+              TabPage {
+                tab: 4
+                AudioSection {
+                  title: AudioI18n.t("routing.section.outputGroups", "OUTPUT GROUPS")
+                  description: AudioI18n.t("routing.outputGroups.desc", "Play through two or more connected outputs at once. Groups appear as one destination everywhere else in the mixer. Devices with separate clocks—especially Bluetooth—may drift slightly.")
+                  AudioOutputGroupCreateRow {
+                    id: outputGroupCreateRow
+                    nav: root
+                    groupName: root.newOutputGroupName
+                    selectedMembers: root.newOutputGroupMembers
+                    options: rulesStore.outputGroupMemberOptions
+                    busy: root.routingMutation
+                    onNameEdited: v => root.newOutputGroupName = v
+                    onMembersEdited: v => root.newOutputGroupMembers = v
+                    onCreateRequested: {
+                      root.clearToast("group")
+                      rulesStore.mutateGroup("create", { name: root.newOutputGroupName, members: root.newOutputGroupMembers }, root.routingMutation)
+                    }
+                    onFocusExited: root.focusCatcher()
+                  }
+                  Repeater {
+                    model: (root.visitedTabs & 16) ? rulesStore.outputGroups : []
+                    delegate: AudioOutputGroupRow {
+                      required property var modelData
+                      nav: root
+                      rulesStore: root.rulesStore
+                      group: modelData
+                    }
+                  }
+                  ToastNote {
+                    kind: "group"
+                    fallbackError: rulesStore.groupError
+                  }
+                }
+                AudioSection {
+                  title: AudioI18n.t("routing.section.appRouting", "APPLICATION ROUTING")
+                  description: AudioI18n.t("routing.appRouting.desc", "Pin an application to a device and it is routed there every time it starts, whenever the device is present. Rules keep working while the application or device is offline.")
+                  NavDropdown {
+                    title: AudioI18n.t("routing.pinApp.title", "Pin application")
+                    subtitle: root.newRuleApp || AudioI18n.t("routing.pinApp.subtitle", "Pick a running application")
+                    triggerLabel: AudioI18n.t("routing.pinApp.trigger", "Choose an application")
+                    value: root.newRuleApp
+                    options: rulesStore.availableApplicationLabels.map(a => ({ value: a, label: a }))
+                    menuEnabled: rulesStore.availableApplicationLabels.length > 0
+                    onSelected: v => root.newRuleApp = v
+                  }
+                  NavDropdown {
+                    title: AudioI18n.t("routing.routeTo.title", "Route it to")
+                    subtitle: AudioI18n.t("routing.routeTo.subtitle", "Outputs pin playback, inputs pin recording.")
+                    triggerLabel: AudioI18n.t("routing.routeTo.trigger", "Choose a device")
+                    value: ""
+                    options: rulesStore.targetOptions
+                    menuEnabled: root.newRuleApp !== "" && !root.routingMutation
+                    onSelected: v => {
+                      let dir = v ? rulesStore.directionForTarget(v) : ""
+                      if (!dir) return
+                      root.pendingRuleAppMessage = AudioI18n.tf("routing.pinnedToast", root.newRuleApp)
+                      if (root.runRuleWrite(["set-app", root.newRuleApp, dir, v])) root.newRuleApp = ""
+                      else root.pendingRuleAppMessage = ""
+                    }
+                  }
+                  Repeater {
+                    model: (root.visitedTabs & 16) ? rulesStore.rules.appRules : []
+                    delegate: NavDropdown {
+                      required property var modelData
+                      readonly property string target: String(modelData.target || "")
+                      title: String(modelData.app || "")
+                      subtitle: rulesStore.ruleSubtitle(modelData)
+                      subtitleColor: rulesStore.targetIsLive(target) ? Qt.darker(root.fg, 1.35) : root.urg
+                      value: target
+                      options: rulesStore.optionsFor(String(modelData.direction || "playback"), target)
+                      menuEnabled: !root.routingMutation
+                      actionIcon: "󰆴"
+                      actionTooltip: AudioI18n.t("routing.deleteRuleTooltip", "Delete rule")
+                      actionUrgent: true
+                      keyboardControl: root.routingControl
+                      onSelected: v => root.runRuleWrite(v ? ["set-app", modelData.app, modelData.direction, v]
+                        : ["del-app", modelData.app, modelData.direction])
+                      onActionTriggered: root.runRuleWrite(["del-app", modelData.app, modelData.direction])
+                    }
+                  }
+                }
+                AudioSection {
+                  title: AudioI18n.t("routing.section.manageDevices", "MANAGE DEVICES")
+                  description: AudioI18n.t("routing.manageDevices.desc", "Give a device a custom name, favorite it to sort it first, or hide it from mixer device lists.")
+                  Repeater {
+                    model: (root.visitedTabs & 16) ? root.managedDevices : []
+                    delegate: AudioDevicePrefRow {
+                      required property var modelData
+                      nav: root
+                      deviceName: String(modelData.name || "")
+                      title: String(modelData.title || "")
+                      favorite: modelData.favorite === true
+                      hidden: modelData.hidden === true
+                      editingAlias: !!deviceName && root.aliasEditingDevice === deviceName
+                      aliasValue: rulesStore.aliasFor(deviceName) || title
+                      busy: root.routingMutation
+                      keyboardControl: root.routingControl
+                      onAliasEditStarted: root.aliasEditingDevice = deviceName
+                      onAliasCommitted: text => root.runRuleWrite(["set-alias", deviceName, String(text || "").trim()])
+                        ? (root.aliasEditingDevice = "") : root.showStatus("routing", AudioI18n.t("routing.busyChange", "Another routing change is still finishing"), true)
+                      onAliasCancelled: root.aliasEditingDevice = ""
+                      onFavoriteToggled: root.runRuleWrite(["set-flag", deviceName, "favorite", String(!favorite)])
+                      onHiddenToggled: root.runRuleWrite(["set-flag", deviceName, "hidden", String(!hidden)])
+                    }
+                  }
+                  ToastNote {
+                    kind: "routing"
+                    fallbackError: rulesStore.error
+                  }
+                }
+              }
+
+              TabPage {
+                tab: 5
+                AudioNote { text: AudioI18n.t("diag.note", "Inspect the live audio graph without changing it. Support reports omit logs, account details, configuration files, and internal device identifiers.") }
+                AudioSection {
+                  title: AudioI18n.t("diag.section.health", "SYSTEM HEALTH")
+                  NavAction {
+                    title: diagnostics.snapshotValid ? AudioI18n.t("diag.checkAgain", "Check system health again") : AudioI18n.t("diag.check", "Check system health")
+                    description: diagnostics.refreshing ? AudioI18n.t("diag.collecting", "Collecting a new read-only snapshot…")
+                      : AudioI18n.t("diag.checkDesc", "Inspect services, graph statistics, devices, formats, and routes.")
+                    icon: "󰑐"
+                    busy: diagnostics.refreshing
+                    actionEnabled: !diagnostics.copying && !diagnostics.speakerTesting && !diagnostics.recovering
+                    onActivated: diagnostics.refresh()
+                  }
+                  AudioNote {
+                    text: diagnostics.error
+                    urgent: true
+                  }
+                  AudioRow {
+                    hoverEnabled: false
+                    bodySpacing: Style.space(8)
+                    RowLayout {
+                      width: parent.width
+                      spacing: Style.space(8)
+                      PlainText {
+                        text: diagnostics.refreshing ? "󰔟" : (!diagnostics.snapshotValid ? "󰋗" : (root.diagSnap.healthy ? "󰄬" : "󰀦"))
+                        color: root.diagHealthColor
+                        font.pixelSize: Style.font.iconLarge
+                      }
+                      AudioRowLabels {
+                        Layout.fillWidth: true
+                        title: diagnostics.refreshing ? AudioI18n.t("diag.checkingServices", "Checking audio services…")
+                          : !diagnostics.snapshotValid ? AudioI18n.t("diag.notRun", "Health check has not run")
+                          : root.diagSnap.healthy ? AudioI18n.t("diag.healthy", "Audio system is healthy") : AudioI18n.t("diag.needsAttention", "Audio needs attention")
+                        titleColor: root.diagHealthColor
+                        subtitle: diagnostics.snapshotValid
+                          ? AudioI18n.tf("diag.versions",
+                              root.diagSnap.versions.pipewire || AudioI18n.t("diag.unknownVersion", "unknown"),
+                              root.diagSnap.versions.wireplumber || AudioI18n.t("diag.unknownVersion", "unknown"))
+                          : AudioI18n.t("diag.useButtonAbove", "Use the button above to collect diagnostics.")
+                      }
+                    }
+                    Repeater {
+                      model: diagnostics.snapshotValid ? root.diagSnap.services : []
+                      delegate: RowLayout {
+                        required property var modelData
+                        width: parent.width
+                        spacing: Style.space(7)
+                        Rectangle {
+                          Layout.preferredWidth: Style.space(6)
+                          Layout.preferredHeight: Style.space(6)
+                          color: modelData.active ? root.fg : root.urg
+                        }
+                        PlainText {
+                          Layout.fillWidth: true
+                          text: modelData.label
+                          font.pixelSize: Style.font.caption
+                          elide: Text.ElideRight
+                        }
+                        PlainText {
+                          text: modelData.active ? AudioI18n.t("diag.serviceRunning", "running") : modelData.activeState + "/" + modelData.subState
+                          color: modelData.active ? Qt.darker(root.fg, 1.35) : root.urg
+                          font.pixelSize: Style.font.caption
+                        }
+                      }
+                    }
+                  }
+                }
+                AudioSection {
+                  visible: diagnostics.snapshotValid
+                  title: AudioI18n.t("diag.section.graph", "PIPEWIRE GRAPH")
+                  AudioRow {
+                    hoverEnabled: false
+                    bodySpacing: Style.space(4)
+                    AudioRowLabels {
+                      width: parent.width
+                      title: root.diagGraphDesc()
+                      subtitle: root.diagGraphLoad()
+                      subtitleColor: root.diagSnap.graph.errors > 0 ? root.urg : Qt.darker(root.fg, 1.35)
+                      subtitleWrap: Text.WordWrap
+                    }
+                  }
+                  Repeater {
+                    model: root.diagSnap.warnings
+                    delegate: AudioNote {
+                      required property string modelData
+                      text: "󰀦  " + modelData
+                      urgent: true
+                      font.pixelSize: Style.font.caption
+                    }
+                  }
+                }
+                AudioSection {
+                  visible: diagnostics.snapshotValid
+                  title: AudioI18n.t("diag.section.deviceFormats", "NEGOTIATED DEVICE FORMATS")
+                  Repeater {
+                    model: root.diagSnap.devices
+                    delegate: AudioRow {
+                      required property var modelData
+                      hoverEnabled: false
+                      bodySpacing: Style.space(3)
+                      AudioRowLabels {
+                        width: parent.width
+                        title: (modelData.direction === "output" ? "󰓃  " : "󰍬  ")
+                          + (modelData.default ? AudioI18n.tf("diag.deviceDefault", modelData.label) : modelData.label)
+                        boldTitle: modelData.default
+                        subtitle: [modelData.format, modelData.channelMap, modelData.profile,
+                          modelData.codec ? AudioI18n.tf("diag.deviceCodec", modelData.codec) : "",
+                          modelData.port, modelData.state || AudioI18n.t("diag.unknownState", "unknown")].filter(Boolean).join(" · ")
+                        subtitleWrap: Text.WordWrap
+                      }
+                    }
+                  }
+                  AudioNote {
+                    visible: diagnostics.loaded && root.diagSnap.devices.length === 0
+                    text: AudioI18n.t("diag.noDevices", "No playback or recording device is currently available.")
+                  }
+                }
+                AudioSection {
+                  visible: diagnostics.snapshotValid
+                  title: AudioI18n.t("diag.section.activeRoutes", "ACTIVE ROUTES")
+                  Repeater {
+                    model: root.diagSnap.routes
+                    delegate: AudioNote {
+                      required property var modelData
+                      dim: 1
+                      text: (modelData.direction === "recording" ? "󰍬  " : "󰐊  ")
+                        + modelData.labels.join(LayoutMirroring.enabled ? "  ←  " : "  →  ")
+                    }
+                  }
+                  AudioNote {
+                    visible: diagnostics.loaded && root.diagSnap.routes.length === 0
+                    text: root.diagCaps.topology
+                      ? AudioI18n.t("diag.noRoutes", "No application audio route is active.")
+                      : AudioI18n.t("diag.topologyUnavailable", "Active route topology is unavailable.")
+                  }
+                }
+                AudioSection {
+                  title: AudioI18n.t("diag.section.actions", "DIAGNOSTIC ACTIONS")
+                  Repeater {
+                    model: 3
+                    delegate: NavAction {
+                      required property int index
+                      readonly property var item: root.diagActions[index]
+                      title: item.title
+                      description: item.desc
+                      icon: item.icon
+                      busy: item.busy
+                      urgentAction: item.urgent
+                      actionEnabled: item.ok
+                      onActivated: item.fn()
+                    }
+                  }
+                  AudioNote {
+                    text: diagnostics.status
+                    isError: true
+                    urgent: diagnostics.statusIsError
+                  }
+                }
+              }
+
+              AudioNote {
+                text: root.error
+                urgent: true
               }
             }
           }
@@ -2581,15 +1273,11 @@ Item {
           anchors.fill: parent
           opened: root.recoveryConfirmOpen
           z: 20
-          message: "Restart PipeWire and WirePlumber with Omarchy audio recovery? Playback and recording will be interrupted, and a stuck USB device may require authorization to reset."
-          confirmText: "Restart audio"
-          background: root.background
-          foreground: root.foreground
-          selectedText: Commons.Color.accent
-          fontFamily: root.fontFamily
-          cornerRadius: Style.cornerRadius
-          onCanceled: root.cancelRecovery()
-          onConfirmed: root.confirmRecovery()
+          message: AudioI18n.t("diag.recoveryConfirm.message", "Restart PipeWire and WirePlumber with Omarchy audio recovery? Playback and recording will be interrupted, and a stuck USB device may require authorization to reset.")
+          cancelText: AudioI18n.t("common.cancel", "Cancel")
+          confirmText: AudioI18n.t("diag.recoveryConfirm.confirm", "Restart audio")
+          onCanceled: root.finishRecoveryDialog(false)
+          onConfirmed: root.finishRecoveryDialog(true)
         }
       }
     }

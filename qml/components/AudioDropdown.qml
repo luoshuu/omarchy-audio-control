@@ -1,379 +1,298 @@
 import QtQuick
 import QtQuick.Controls as QQC
+import QtQuick.Layouts
 import qs.Ui
+import qs.Ui as Ui
 import qs.Commons
 import qs.Commons as Commons
+import "../core"
 
 Item {
   id: root
-
   property string label: ""
   property string value: ""
   property var options: []
   property bool multiple: false
   property var values: []
-  property string triggerLabel: "Choose an option"
-  property string emptyText: "No options available"
-  property string searchPlaceholder: "Search"
-  property string noMatchesText: "No matches"
-  property bool triggerFocusable: false
-
+  property string triggerLabel: AudioI18n.t("dropdown.chooseOption", "Choose an option")
+  property string emptyText: AudioI18n.t("dropdown.noOptions", "No options available")
   property color foreground: Commons.Color.popups.text
-  property color background: Commons.Color.popups.background
-  property color popupBorder: Commons.Color.popups.border
-  property color accent: Commons.Color.accent
   property string fontFamily: Style.font.family
-  property int rowHeight: Style.spacing.controlHeight
-  property int popupRowHeight: Style.space(34)
-  property bool showLabel: true
   property string popupDirection: "down"
   property int popupWidth: 0
   property int popupOffsetX: 0
-  property bool chevronOnly: false
-  property bool showChevron: true
-  property bool triggerChrome: true
+  property bool invisibleTrigger: false
   property bool hasCursor: false
-
   readonly property bool popupOpen: menu.visible
   readonly property bool searchable: options.length > 8
-
+  readonly property int rowH: Style.space(34)
   signal changed(string value)
   signal selectionChanged(var values)
   signal hovered(bool isHovered)
 
-  function open() {
-    if (enabled && visible) menu.open()
-  }
-  function close() { menu.close() }
-  function toggle() { if (popupOpen) close(); else open() }
-
+  implicitWidth: Style.spacing.dropdownWidth
+  implicitHeight: content.implicitHeight
+  opacity: invisibleTrigger || enabled ? 1 : 0.6
   onEnabledChanged: if (!enabled) close()
   onVisibleChanged: if (!visible) close()
 
-  function optionValue(option) {
-    return option && typeof option === "object" ? String(option.value) : String(option)
+  component DropText: PlainText {
+    foreground: root.foreground
+    font.family: root.fontFamily
   }
-  function optionLabel(option) {
-    return option && typeof option === "object" ? String(option.label ?? option.value) : String(option)
-  }
-  function isSelected(option) {
-    var key = optionValue(option)
-    return multiple ? values.indexOf(key) >= 0 : key === value
-  }
+
+  function open() { if (enabled && visible) menu.open() }
+  function close() { menu.close() }
+  function toggle() { return popupOpen ? close() : open() }
+  function optVal(o) { return o && typeof o === "object" ? String(o.value) : String(o) }
+  function optLabel(o) { return o && typeof o === "object" ? String(o.label ?? o.value) : String(o) }
+  function isSelected(o) { return multiple ? values.includes(optVal(o)) : optVal(o) === value }
   function currentLabel() {
-    if (multiple) {
-      if (values.length > 1) return values.length + " selected"
-      if (values.length === 0) return ""
+    if (multiple && values.length !== 1) {
+      if (values.length <= 1) return ""
+      return typeof AudioI18n !== "undefined"
+        ? AudioI18n.tnf("dropdown.selectedCount", values.length, AudioI18n.formatNumber(values.length))
+        : values.length + " selected"
     }
-    var key = multiple ? values[0] : value
-    var option = options.find(function(entry) { return optionValue(entry) === key })
-    return option === undefined ? key : optionLabel(option)
+    let key = multiple ? values[0] : value
+    let opt = options.find(e => optVal(e) === key)
+    return opt === undefined ? key : optLabel(opt)
   }
   function commit(option) {
     if (option === null || option === undefined) return
-    var key = optionValue(option)
+    let key = optVal(option)
     if (!multiple) {
       menu.dismiss()
-      changed(key)
-      return
+      return changed(key)
     }
-    var selected = values.slice()
-    var index = selected.indexOf(key)
-    if (index >= 0) selected.splice(index, 1)
-    else selected.push(key)
-    selectionChanged(selected)
+    let next = values.slice()
+    let idx = next.indexOf(key)
+    if (idx >= 0) next.splice(idx, 1)
+    else next.push(key)
+    selectionChanged(next)
   }
-
-  implicitWidth: Style.spacing.dropdownWidth
-  implicitHeight: content.implicitHeight
 
   Column {
     id: content
     width: parent.width
     spacing: Style.spacing.labelGap
-
-    Text {
-      textFormat: Text.PlainText
-      visible: root.showLabel && root.label !== ""
+    DropText {
+      visible: root.label !== ""
       width: parent.width
       text: root.label
-      color: Qt.darker(root.foreground, 1.4)
-      font.family: root.fontFamily
+      dim: 1.4
       font.pixelSize: Style.font.caption
       font.bold: true
       elide: Text.ElideRight
     }
-
     BorderSurface {
       id: trigger
       width: parent.width
-      height: root.rowHeight
+      height: root.invisibleTrigger ? root.height : Style.spacing.controlHeight
       radius: Style.cornerRadius
       readonly property bool focused: activeFocus || root.popupOpen
-      readonly property bool hot: triggerHover.hovered || root.hasCursor
-      color: root.triggerChrome
-        ? Style.controlFill(focused, hot, root.foreground, root.accent) : "transparent"
-      borderSpec: root.triggerChrome
-        ? Border.controlSpec(focused ? "focus" : (hot ? "hover-cursor" : "normal"),
-            root.foreground, root.accent)
-        : Border.none()
-      activeFocusOnTab: root.triggerFocusable
+      readonly property bool hot: trigMouse.containsMouse || root.hasCursor
+      color: root.invisibleTrigger ? "transparent" : Style.controlFill(focused, hot, root.foreground, Commons.Color.accent)
+      borderSpec: root.invisibleTrigger ? Border.none()
+        : Border.controlSpec(focused ? "focus" : (hot ? "hover-cursor" : "normal"), root.foreground, Commons.Color.accent)
       Accessible.role: Accessible.ComboBox
-      Accessible.name: root.label || root.currentLabel() || root.triggerLabel
+      Accessible.name: root.label || triggerLabel.cur || root.triggerLabel
       Accessible.onPressAction: root.toggle()
-
-      HoverHandler {
-        id: triggerHover
-        onHoveredChanged: root.hovered(hovered)
+      Keys.onPressed: e => {
+        if (![Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space, Qt.Key_Down].includes(e.key)) return
+        root.toggle()
+        e.accepted = true
       }
-
-      Keys.onPressed: function(event) {
-        if ([Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space, Qt.Key_Down].includes(event.key)) {
-          root.toggle()
-          event.accepted = true
+      RowLayout {
+        visible: !root.invisibleTrigger
+        anchors.fill: parent
+        anchors.leftMargin: trigger.borderLeft + Style.spacing.controlPaddingX
+        anchors.rightMargin: trigger.borderRight + Style.spacing.controlGap
+        spacing: Style.spacing.controlGap
+        DropText {
+          id: triggerLabel
+          readonly property string cur: root.currentLabel()
+          Layout.fillWidth: true
+          text: cur || root.triggerLabel
+          dim: cur ? 1 : 1.4
+          elide: Text.ElideRight
+        }
+        DropText {
+          text: root.popupOpen ? "󰅃" : "󰅀"
+          color: root.popupOpen ? Commons.Color.accent : Qt.darker(root.foreground, 1.25)
         }
       }
-
-      Text {
-        id: triggerLabel
-        textFormat: Text.PlainText
-        visible: !root.chevronOnly
-        anchors.left: parent.left
-        anchors.right: chevron.visible ? chevron.left : parent.right
-        anchors.verticalCenter: parent.verticalCenter
-        anchors.leftMargin: trigger.borderLeft + Style.spacing.controlPaddingX
-        anchors.rightMargin: Style.spacing.controlGap
-        text: root.currentLabel() || root.triggerLabel
-        color: root.currentLabel() ? root.foreground : Qt.darker(root.foreground, 1.4)
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.body
-        elide: Text.ElideRight
-      }
-
-      Text {
-        id: chevron
-        textFormat: Text.PlainText
-        visible: root.showChevron
-        anchors.right: root.chevronOnly ? undefined : parent.right
-        anchors.horizontalCenter: root.chevronOnly ? parent.horizontalCenter : undefined
-        anchors.verticalCenter: parent.verticalCenter
-        anchors.rightMargin: root.chevronOnly ? 0 : trigger.borderRight + Style.spacing.controlGap
-        text: root.popupOpen ? "󰅃" : "󰅀"
-        color: root.popupOpen ? root.accent : Qt.darker(root.foreground, 1.25)
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.body
-      }
-
       PanelToolTip {
-        visible: triggerHover.hovered && triggerLabel.truncated && !root.popupOpen && !root.chevronOnly
+        visible: !root.invisibleTrigger && trigMouse.containsMouse && triggerLabel.truncated && !root.popupOpen
         text: triggerLabel.text
       }
-
-      TapHandler {
+      MouseArea {
+        id: trigMouse
+        anchors.fill: parent
+        hoverEnabled: true
         cursorShape: Qt.PointingHandCursor
-        onTapped: {
+        onContainsMouseChanged: root.hovered(containsMouse)
+        onClicked: {
           trigger.forceActiveFocus()
           root.toggle()
         }
       }
-
       QQC.Popup {
         id: menu
         objectName: "audioDropdownPopup"
         popupType: QQC.Popup.Item
         focus: true
         closePolicy: QQC.Popup.CloseOnEscape | QQC.Popup.CloseOnPressOutsideParent
-
-        readonly property Item windowContent: trigger.Window.window ? trigger.Window.window.contentItem : null
-        readonly property real edge: Style.space(8)
-        readonly property real gap: Style.space(4)
-        property point anchor: Qt.point(0, 0)
-        readonly property real spaceAbove: anchor.y - gap - edge
-        readonly property real spaceBelow: windowContent ? windowContent.height - anchor.y - trigger.height - gap - edge : preferredHeight
-        readonly property bool canOpenLeft: anchor.x >= width + gap + edge
-        readonly property bool canOpenRight: windowContent
-          && windowContent.width - anchor.x - trigger.width >= width + gap + edge
-        readonly property bool left: root.popupDirection === "left" ? canOpenLeft : root.popupDirection === "right" && !canOpenRight && canOpenLeft
-        readonly property bool right: root.popupDirection === "right" ? canOpenRight : root.popupDirection === "left" && !canOpenLeft && canOpenRight
-        readonly property bool above: root.popupDirection === "up"
-          ? spaceAbove >= preferredHeight || spaceAbove >= spaceBelow
-          : spaceBelow < preferredHeight && spaceAbove > spaceBelow
-        readonly property real searchHeight: root.searchable ? Style.space(44) : 0
-        readonly property real preferredHeight: Math.max(1, Math.min(root.options.length, 8))
-          * root.popupRowHeight + searchHeight + topPadding + bottomPadding
-        readonly property real windowHeight: windowContent ? Math.max(0, windowContent.height - edge * 2) : preferredHeight
-        readonly property real verticalSpace: above ? spaceAbove : spaceBelow
-        readonly property real horizontalAnchor: root.LayoutMirroring.enabled ? trigger.width - width : 0
-        property Item previousFocus: null
-
-        width: {
-          var desired = Math.max(root.popupWidth || trigger.width, Style.space(300))
-          return windowContent ? Math.min(desired, Math.max(0, windowContent.width - edge * 2)) : desired
-        }
-        height: {
-          if (left || right) return Math.min(preferredHeight, windowHeight)
-          var minimum = searchHeight + root.popupRowHeight + topPadding + bottomPadding
-          return Math.min(preferredHeight, windowHeight, Math.max(minimum, verticalSpace))
-        }
-        x: {
-          var offsetX = root.LayoutMirroring.enabled ? -root.popupOffsetX : root.popupOffsetX
-          var wanted = left ? -width - gap : (right ? trigger.width + gap : horizontalAnchor + offsetX)
-          if (!windowContent) return wanted
-          return Math.max(edge - anchor.x, Math.min(wanted, windowContent.width - edge - width - anchor.x))
-        }
-        y: {
-          var wanted = left || right ? (trigger.height - height) / 2 : (above ? -height - gap : trigger.height + gap)
-          if (!windowContent) return wanted
-          return Math.max(edge - anchor.y, Math.min(wanted, windowContent.height - edge - height - anchor.y))
-        }
-
         padding: Style.space(6)
+        property point anchor: Qt.point(0, 0)
+        property Item prevFocus: null
+        readonly property Item win: trigger.Window.window ? trigger.Window.window.contentItem : null
+        readonly property real searchH: root.searchable ? Style.space(44) : 0
+        readonly property var geom: {
+          let edge = Style.space(8)
+          let gap = Style.space(4)
+          let pad = topPadding + bottomPadding
+          let w = Math.max(root.popupWidth || trigger.width, Style.space(300))
+          if (win) w = Math.min(w, Math.max(0, win.width - edge * 2))
+          let prefH = Math.max(1, Math.min(root.options.length, 8)) * root.rowH + searchH + pad
+          let spA = anchor.y - gap - edge
+          let spB = win ? win.height - anchor.y - trigger.height - gap - edge : prefH
+          let canL = anchor.x >= w + gap + edge
+          let canR = win && win.width - anchor.x - trigger.width >= w + gap + edge
+          let side = root.popupDirection === "left" ? (canL ? -1 : (canR ? 1 : 0))
+            : root.popupDirection === "right" ? (canR ? 1 : (canL ? -1 : 0)) : 0
+          let above = root.popupDirection === "up" ? spA >= prefH || spA >= spB : spB < prefH && spA > spB
+          let h = Math.min(prefH, win ? Math.max(0, win.height - edge * 2) : prefH,
+            side ? prefH : Math.max(searchH + root.rowH + pad, above ? spA : spB))
+          let wx = side < 0 ? -w - gap : (side > 0 ? trigger.width + gap
+            : (root.LayoutMirroring.enabled ? trigger.width - w - root.popupOffsetX : root.popupOffsetX))
+          let wy = side ? (trigger.height - h) / 2 : (above ? -h - gap : trigger.height + gap)
+          return {
+            w, h,
+            x: win ? Math.max(edge - anchor.x, Math.min(wx, win.width - edge - w - anchor.x)) : wx,
+            y: win ? Math.max(edge - anchor.y, Math.min(wy, win.height - edge - h - anchor.y)) : wy
+          }
+        }
+        width: geom.w
+        height: geom.h
+        x: geom.x
+        y: geom.y
         background: BorderSurface {
-          color: root.background
-          borderSpec: Border.localOrSurfaceSpec("popups", "border", root.popupBorder,
-            Commons.Color.popups.border, Style.normalBorderWidth)
+          color: Commons.Color.popups.background
+          borderSpec: Border.surfaceSpec("popups", "border", Commons.Color.popups.border, Style.normalBorderWidth)
           radius: Style.cornerRadius
         }
         enter: Transition {
-          NumberAnimation { property: "opacity"; from: 0; to: 1; duration: Style.duration(100); easing.type: Easing.OutCubic }
+          NumberAnimation {
+            property: "opacity"
+            from: 0
+            to: 1
+            duration: Style.duration(100)
+            easing.type: Easing.OutCubic
+          }
         }
-
         function place() {
-          if (!windowContent) return
-          var next = trigger.mapToItem(windowContent, 0, 0)
+          let next = win ? trigger.mapToItem(win, 0, 0) : anchor
           if (next.x !== anchor.x || next.y !== anchor.y) anchor = next
         }
         function dismiss() {
           close()
-          var target = previousFocus || trigger
-          if (target.visible && target.enabled) target.forceActiveFocus()
+          let t = prevFocus || trigger
+          if (t.visible && t.enabled) t.forceActiveFocus()
         }
         function move(step) {
-          if (list.count <= 0) { list.currentIndex = -1; return }
-          list.currentIndex = Math.max(0, Math.min(list.count - 1, list.currentIndex + step))
+          list.currentIndex = list.count <= 0 ? -1 : Math.max(0, Math.min(list.count - 1, list.currentIndex + step))
         }
-
-        function focusOptions() {
-          if (!visible || search.activeFocus || list.activeFocus) return
-          if (root.searchable) search.forceActiveFocus()
-          else list.forceActiveFocus()
-        }
-
         onAboutToShow: {
-          previousFocus = trigger.Window.window ? trigger.Window.window.activeFocusItem : null
+          prevFocus = trigger.Window.window ? trigger.Window.window.activeFocusItem : null
           place()
           search.clear()
           list.restoreSelection()
         }
-        onVisibleChanged: if (visible) Qt.callLater(focusOptions)
-
         onOpened: {
-          focusOptions()
+          if (!search.activeFocus && !list.activeFocus) (root.searchable ? search : list).forceActiveFocus()
           if (list.currentIndex >= 0) list.positionViewAtIndex(list.currentIndex, ListView.Contain)
         }
-
-        // The trigger can move while a scroll view is still decelerating.
-        Timer { interval: 50; repeat: true; running: menu.visible; onTriggered: menu.place() }
-
+        Timer {
+          interval: 50
+          repeat: true
+          running: menu.visible
+          onTriggered: menu.place()
+        }
         contentItem: Item {
-          QQC.TextField {
+          Ui.TextField {
             id: search
             objectName: "audioDropdownSearch"
             visible: root.searchable
             width: parent.width
-            height: root.searchable ? menu.searchHeight - Style.space(4) : 0
-            placeholderText: root.searchPlaceholder
+            height: root.searchable ? menu.searchH - Style.space(4) : 0
+            placeholderText: AudioI18n.t("dropdown.search", "Search")
             Accessible.name: placeholderText
-            color: root.foreground
-            placeholderTextColor: Qt.darker(root.foreground, 1.45)
-            selectionColor: root.accent
-            selectedTextColor: root.background
+            foreground: root.foreground
             font.family: root.fontFamily
-            font.pixelSize: Style.font.body
-            leftPadding: Style.space(10)
-            rightPadding: search.text === "" ? Style.space(10) : clearSearch.width + Style.space(8)
-            selectByMouse: true
-            background: Rectangle {
-              radius: Style.cornerRadius
-              color: Style.normalFillFor(root.foreground, root.accent)
-              border.color: search.activeFocus ? Style.focusBorderFor(root.foreground, root.accent) : "transparent"
-            }
-
+            trailingPadding: text === "" ? 0 : clearSearch.width + Style.space(8)
             Keys.onEscapePressed: menu.dismiss()
             Keys.onDownPressed: {
-              if (list.count > 0) {
-                if (list.currentIndex < 0) menu.move(1)
-                list.keyboardNavigating = true
-                list.forceActiveFocus()
-              }
+              if (list.count <= 0) return
+              if (list.currentIndex < 0) menu.move(1)
+              list.kbNav = true
+              list.forceActiveFocus()
             }
             onAccepted: if (list.currentIndex >= 0 && list.currentIndex < list.count) root.commit(list.model[list.currentIndex])
           }
-
-          Button {
+          AudioIconButton {
             id: clearSearch
             anchors.right: search.right
             anchors.rightMargin: Style.space(3)
             anchors.verticalCenter: search.verticalCenter
             visible: search.visible && search.text !== ""
             iconText: "󰅖"
-            tooltipText: "Clear search"
+            tooltipText: AudioI18n.t("dropdown.clearSearch", "Clear search")
             foreground: root.foreground
             onClicked: {
               search.clear()
               search.forceActiveFocus()
             }
           }
-
-          Text {
-            textFormat: Text.PlainText
+          DropText {
             visible: list.count === 0
             anchors.centerIn: list
-            text: search.text === "" ? root.emptyText : root.noMatchesText
-            color: Qt.darker(root.foreground, 1.35)
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.body
+            text: search.text === "" ? root.emptyText : AudioI18n.t("dropdown.noMatches", "No matches")
+            dim: 1.35
           }
-
           ListView {
             id: list
             objectName: "audioDropdownOptions"
             anchors.fill: parent
-            anchors.topMargin: menu.searchHeight
+            anchors.topMargin: menu.searchH
             clip: true
             boundsBehavior: Flickable.StopAtBounds
             keyNavigationEnabled: false
-            readonly property bool overflows: count * root.popupRowHeight > height
-            readonly property real scrollGutter: overflows ? scrollbar.width + Style.space(3) : 0
-            readonly property real optionWidth: width - scrollGutter
-            readonly property real optionX: root.LayoutMirroring.enabled ? scrollGutter : 0
+            readonly property bool overflows: count * root.rowH > height
+            readonly property real gutter: overflows ? scrollbar.width + Style.space(3) : 0
+            readonly property real optionW: width - gutter
+            readonly property real optionX: root.LayoutMirroring.enabled ? gutter : 0
             readonly property int hoveredIndex: listHover.hovered
-              && listHover.point.position.x >= optionX
-              && listHover.point.position.x < optionX + optionWidth
+              && listHover.point.position.x >= optionX && listHover.point.position.x < optionX + optionW
               ? indexAt(listHover.point.position.x + contentX, listHover.point.position.y + contentY) : -1
-            property bool keyboardNavigating: false
+            property bool kbNav: false
             model: {
-              var query = root.searchable ? search.text.trim().toLowerCase() : ""
-              if (!query) return root.options
-              var terms = query.split(/\s+/)
-              return root.options.filter(function(option) {
-                var text = root.optionLabel(option).toLowerCase()
-                return terms.every(function(term) { return text.includes(term) })
-              })
+              let q = root.searchable ? search.text.trim().toLowerCase() : ""
+              if (!q) return root.options
+              let terms = q.split(/\s+/)
+              return root.options.filter(o => terms.every(t => root.optLabel(o).toLowerCase().includes(t)))
             }
             function restoreSelection() {
-              keyboardNavigating = false
-              var selected = model.findIndex(function(option) { return root.isSelected(option) })
-              currentIndex = selected >= 0 || !search.text || count === 0 ? selected : 0
+              kbNav = false
+              let sel = model.findIndex(o => root.isSelected(o))
+              currentIndex = sel >= 0 || !search.text || count === 0 ? sel : 0
             }
             onModelChanged: restoreSelection()
-
             HoverHandler {
               id: listHover
-              onHoveredChanged: if (hovered) list.keyboardNavigating = false
-              onPointChanged: if (hovered) list.keyboardNavigating = false
+              onHoveredChanged: if (hovered) list.kbNav = false
+              onPointChanged: if (hovered) list.kbNav = false
             }
-
             QQC.ScrollBar.vertical: QQC.ScrollBar {
               id: scrollbar
               objectName: "audioDropdownScrollBar"
@@ -385,89 +304,74 @@ Item {
                 color: Util.alpha(root.foreground, scrollbar.active ? 0.65 : 0.35)
               }
             }
-
-            Keys.onPressed: function(event) {
-              var key = event.key
-              if (key === Qt.Key_Escape) menu.dismiss()
-              else if (key === Qt.Key_Up || event.text === "k") {
+            Keys.onPressed: e => {
+              let k = e.key
+              let page = Math.max(1, Math.floor(height / root.rowH))
+              if (k === Qt.Key_Escape) menu.dismiss()
+              else if (k === Qt.Key_Up || e.text === "k") {
                 if (currentIndex <= 0 && root.searchable) search.forceActiveFocus()
                 else menu.move(-1)
-              } else if (key === Qt.Key_Down || event.text === "j") menu.move(1)
-              else if (key === Qt.Key_Home) { if (count > 0) currentIndex = 0 }
-              else if (key === Qt.Key_End) { if (count > 0) currentIndex = count - 1 }
-              else if (key === Qt.Key_PageUp) menu.move(-Math.max(1, Math.floor(height / root.popupRowHeight)))
-              else if (key === Qt.Key_PageDown) menu.move(Math.max(1, Math.floor(height / root.popupRowHeight)))
-              else if (key === Qt.Key_Return || key === Qt.Key_Enter || key === Qt.Key_Space) {
+              } else if (k === Qt.Key_Down || e.text === "j") menu.move(1)
+              else if (k === Qt.Key_Home || k === Qt.Key_End) { if (count > 0) currentIndex = k === Qt.Key_Home ? 0 : count - 1 }
+              else if (k === Qt.Key_PageUp || k === Qt.Key_PageDown) menu.move(k === Qt.Key_PageUp ? -page : page)
+              else if ([Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space].includes(k)) {
                 if (currentIndex >= 0 && currentIndex < count) root.commit(model[currentIndex])
-              } else if (root.searchable && event.text === "/") search.forceActiveFocus()
+              } else if (root.searchable && e.text === "/") search.forceActiveFocus()
               else return
-              keyboardNavigating = true
-              event.accepted = true
+              kbNav = true
+              e.accepted = true
             }
-
             delegate: Rectangle {
-              id: optionRow
+              id: opt
               required property var modelData
               required property int index
               readonly property bool selected: root.isSelected(modelData)
               readonly property bool action: !!modelData && modelData.action === true
-              readonly property bool hot: list.keyboardNavigating
-                ? list.activeFocus && ListView.isCurrentItem : list.hoveredIndex === index
+              readonly property bool hot: list.kbNav ? list.activeFocus && ListView.isCurrentItem : list.hoveredIndex === index
               x: list.optionX
-              width: list.optionWidth
-              height: root.popupRowHeight
+              width: list.optionW
+              height: root.rowH
               radius: Style.cornerRadius
-              color: hot ? Style.hoverFillFor(root.foreground, root.accent) : "transparent"
+              color: hot ? Style.hoverFillFor(root.foreground, Commons.Color.accent) : "transparent"
               border.width: hot ? Style.hoverBorderWidth : 0
-              border.color: Style.hoverBorderFor(root.foreground, root.accent)
+              border.color: Style.hoverBorderFor(root.foreground, Commons.Color.accent)
               Accessible.role: root.multiple ? Accessible.CheckBox : Accessible.ListItem
-              Accessible.name: optionText.text
+              Accessible.name: optText.text
               Accessible.checkable: root.multiple
               Accessible.checked: selected
               Accessible.selected: selected
               Accessible.onPressAction: root.commit(modelData)
-
-              Text {
-                id: optionText
-                textFormat: Text.PlainText
-                anchors.left: parent.left
-                anchors.right: marker.left
-                anchors.verticalCenter: parent.verticalCenter
+              RowLayout {
+                anchors.fill: parent
                 anchors.leftMargin: Style.space(10)
-                anchors.rightMargin: Style.space(6)
-                text: root.optionLabel(optionRow.modelData)
-                color: optionRow.action ? root.accent : root.foreground
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.body
-                font.bold: optionRow.selected
-                elide: Text.ElideRight
-              }
-
-              Text {
-                id: marker
-                textFormat: Text.PlainText
-                anchors.right: parent.right
                 anchors.rightMargin: Style.space(8)
-                anchors.verticalCenter: parent.verticalCenter
-                width: Style.space(16)
-                horizontalAlignment: Text.AlignHCenter
-                text: optionRow.selected ? "✓" : (root.multiple ? "□" : (optionRow.action ? "↵" : ""))
-                color: optionRow.selected ? Style.selectedStateColor(root.foreground, root.accent)
-                  : Qt.darker(root.foreground, 1.5)
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.body
+                spacing: Style.space(6)
+                DropText {
+                  id: optText
+                  Layout.fillWidth: true
+                  text: root.optLabel(opt.modelData)
+                  color: opt.action ? Commons.Color.accent : root.foreground
+                  font.bold: opt.selected
+                  elide: Text.ElideRight
+                }
+                DropText {
+                  Layout.preferredWidth: Style.space(16)
+                  horizontalAlignment: Text.AlignHCenter
+                  text: opt.selected ? "✓" : (root.multiple ? "□" : (opt.action ? "↵" : ""))
+                  color: opt.selected ? Style.selectedStateColor(root.foreground, Commons.Color.accent)
+                    : Qt.darker(root.foreground, 1.5)
+                }
               }
-
               TapHandler {
                 cursorShape: Qt.PointingHandCursor
                 onTapped: {
-                  list.currentIndex = optionRow.index
-                  root.commit(optionRow.modelData)
+                  list.currentIndex = opt.index
+                  root.commit(opt.modelData)
                 }
               }
               PanelToolTip {
-                visible: hot && !list.keyboardNavigating && optionText.truncated && !list.moving
-                text: optionText.text
+                visible: hot && !list.kbNav && optText.truncated && !list.moving
+                text: optText.text
               }
             }
           }
