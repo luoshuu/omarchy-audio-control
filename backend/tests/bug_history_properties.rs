@@ -120,7 +120,7 @@ impl Rng {
         let count = self.gen_inclusive(0, max_len);
         let mut out = String::new();
         for _ in 0..count {
-            out.push_str(self.pick(PIECES));
+            out.push_str(PIECES[self.gen_range(PIECES.len())]);
         }
         out
     }

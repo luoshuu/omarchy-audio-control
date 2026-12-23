@@ -220,6 +220,7 @@ Item {
           onTriggered: menu.place()
         }
         contentItem: Item {
+          id: menuContent
           Ui.TextField {
             id: search
             objectName: "audioDropdownSearch"
@@ -230,7 +231,8 @@ Item {
             Accessible.name: placeholderText
             foreground: root.foreground
             font.family: root.fontFamily
-            trailingPadding: text === "" ? 0 : clearSearch.width + Style.space(8)
+            leftPadding: menuContent.LayoutMirroring.enabled && text !== "" ? clearSearch.width + Style.space(8) : horizontalPadding
+            rightPadding: !menuContent.LayoutMirroring.enabled && text !== "" ? clearSearch.width + Style.space(8) : horizontalPadding
             Keys.onEscapePressed: menu.dismiss()
             Keys.onDownPressed: {
               if (list.count <= 0) return
