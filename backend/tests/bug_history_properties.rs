@@ -877,7 +877,7 @@ fn prop_scene_strips_output_mutes_and_off_profiles_while_failing_closed_on_input
                         .get(dname)
                         .copied()
                         .unwrap_or(false);
-                    if muted != !expected_unmuted {
+                    if muted == expected_unmuted {
                         return Err(format!(
                             "input mute fail-closed violated for {dname}: got {muted}, expected {}",
                             !expected_unmuted
