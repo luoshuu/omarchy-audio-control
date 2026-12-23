@@ -1,0 +1,3 @@
+singleton AudioI18n 1.0 AudioI18n.qml
+AudioRuntime 1.0 AudioRuntime.qml
+Service 1.0 Service.qml
