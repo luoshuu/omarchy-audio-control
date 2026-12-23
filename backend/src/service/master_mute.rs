@@ -189,7 +189,7 @@ impl MasterMute {
                     Err(e) if e.code == "stale_node" => continue,
                     Err(_) => return self.confirm(&current, &own),
                 };
-                if !(is_stream && !self.muted) && node.audio.muted == Some(self.muted) {
+                if (self.muted || !is_stream) && node.audio.muted == Some(self.muted) {
                     continue;
                 }
                 let new_owner = if is_stream && self.muted {

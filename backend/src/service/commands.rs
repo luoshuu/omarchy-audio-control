@@ -469,12 +469,12 @@ impl Service {
     }
 
     pub(super) fn clear_pending_groups(&self) {
-        if !self
+        if self
             .state
             .borrow()
             .get("pendingGroups")
             .and_then(Value::as_array)
-            .is_some_and(|i| !i.is_empty())
+            .is_none_or(|i| i.is_empty())
         {
             return;
         }

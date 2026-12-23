@@ -25,6 +25,8 @@ struct CatalogState {
     initialized: bool,
     last_sequence: u64,
     generation: String,
+    ready: bool,
+    connected: bool,
     revs: [u64; 4],
 }
 

@@ -95,7 +95,10 @@ impl Service {
             if graph.sequence != 0 {
                 cat.last_sequence = graph.sequence;
             }
-            let same = cat.initialized && cat.generation == graph.generation;
+            let same = cat.initialized
+                && cat.generation == graph.generation
+                && cat.ready == graph.ready
+                && cat.connected == graph.connected;
             let ch = if tracked {
                 std::array::from_fn(|i| !same || cat.revs[i] != graph.revs[i])
             } else {
@@ -106,6 +109,8 @@ impl Service {
             };
             cat.initialized = true;
             cat.generation.clone_from(&graph.generation);
+            cat.ready = graph.ready;
+            cat.connected = graph.connected;
             cat.revs = graph.revs;
             ch
         };
@@ -437,5 +442,60 @@ mod tests {
         let state = service.state.borrow().clone();
         assert_eq!(state["outputs"]["virtualInputs"]["55"]["volume"], 0.3);
         assert_eq!(state["outputs"]["virtualInputs"]["55"]["muted"], true);
+    }
+
+    #[test]
+    fn publish_graph_republishes_policies_when_graph_becomes_ready() {
+        use crate::native::MetadataValue;
+        use std::collections::BTreeMap;
+
+        let service = Service::new().unwrap();
+        let entry = |key: &str, value: &str| {
+            (
+                format!("0:{key}"),
+                MetadataValue {
+                    subject: 0,
+                    key: key.into(),
+                    value: value.into(),
+                    type_: "Spa:String:JSON".into(),
+                },
+            )
+        };
+        let mut graph = Graph {
+            sequence: 1,
+            connected: true,
+            ready: false,
+            generation: "gen-policy".into(),
+            revs: [1, 1, 1, 1],
+            metadata_ids: BTreeMap::from([
+                ("schema-sm-settings".into(), 10),
+                ("sm-settings".into(), 11),
+                ("persistent-sm-settings".into(), 12),
+            ]),
+            metadata: BTreeMap::from([
+                (
+                    "schema-sm-settings".into(),
+                    BTreeMap::from([entry("node.features.audio.mono", "{}")]),
+                ),
+                (
+                    "sm-settings".into(),
+                    BTreeMap::from([entry("node.features.audio.mono", "false")]),
+                ),
+                ("persistent-sm-settings".into(), BTreeMap::new()),
+            ]),
+            ..Graph::default()
+        };
+        service.publish_graph(&graph);
+        assert_eq!(service.state.borrow()["policies"], serde_json::json!({}));
+
+        // Graph becomes ready later without another metadata revision bump.
+        graph.sequence = 2;
+        graph.ready = true;
+        graph.revs[0] = 2;
+        service.publish_graph(&graph);
+        assert_eq!(
+            service.state.borrow()["policies"]["node.features.audio.mono"],
+            serde_json::json!(false)
+        );
     }
 }

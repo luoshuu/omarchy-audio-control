@@ -172,7 +172,7 @@ impl<'a> View<'a> {
         let mut reverse_rec = vec![Adj::Empty; if need_master { n } else { 0 }];
         for link in graph.live_links() {
             let in_i = index.idx(link.input_node);
-            if !in_i.is_some_and(|i| flags[i] & F_MON != 0) {
+            if in_i.is_none_or(|i| flags[i] & F_MON == 0) {
                 if let Some(o) = index.idx(link.output_node) {
                     forward[o].push(link.input_node);
                 }
@@ -351,7 +351,7 @@ impl<'a> MasterTargets<'a> {
     }
 }
 
-pub fn master_targets<'a>(graph: &'a Graph) -> MasterTargets<'a> {
+pub fn master_targets(graph: &Graph) -> MasterTargets<'_> {
     let mut result = MasterTargets::default();
     if !graph.ready || !graph.connected || graph.nodes.len() > 4096 || graph.links.len() > 8192 {
         return result;

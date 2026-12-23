@@ -646,10 +646,10 @@ pub fn support_report_with_home(snapshot: &Value, user: &str, host: &str, home: 
     text
 }
 
-fn scan_replace<'a>(
-    text: Cow<'a, str>,
+fn scan_replace(
+    text: Cow<'_, str>,
     mut hit: impl FnMut(&str, usize) -> Option<(usize, &'static str)>,
-) -> Cow<'a, str> {
+) -> Cow<'_, str> {
     let bytes = text.as_bytes();
     let (mut i, mut copied, mut out) = (0, 0, None::<String>);
     while i < bytes.len() {

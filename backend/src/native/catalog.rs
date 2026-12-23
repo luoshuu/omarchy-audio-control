@@ -401,7 +401,7 @@ pub(super) struct Card<'a> {
     pub choices: Vec<&'a Profile>,
 }
 
-fn card_with<'a>(device: &'a Device, unique_name: bool) -> Option<Card<'a>> {
+fn card_with(device: &Device, unique_name: bool) -> Option<Card<'_>> {
     let name = device.prop("device.name")?;
     if !is_valid_id(name, 160) || !unique_name {
         return None;
