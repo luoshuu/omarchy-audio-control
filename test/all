@@ -44,6 +44,10 @@ echo "PASS: Rust backend"
 node "$TEST_DIR/capture-notifications.js" || fail "capture notifications"
 node "$TEST_DIR/panel-actions.js" || fail "panel actions"
 node "$TEST_DIR/protocol.js" || fail "QML service protocol"
+node "$TEST_DIR/platform-hints.js" || fail "platform audio hints and virtual inputs"
+node "$TEST_DIR/i18n.js" || fail "multi-language localization"
+node "$TEST_DIR/property-bugs.js" || fail "QML and model property tests"
+python3 "$TEST_DIR/property-helpers.py" || fail "helper script property tests"
 python3 "$TEST_DIR/integration/native_backend.py" || fail "native backend preparation"
 
 runtime_safety_dir=$(mktemp -d)
@@ -217,7 +221,7 @@ assert.deepEqual(model.parseAudioPreferences(JSON.stringify({
 })), {
   version: 1,
   defaults: { output: '', input: ' input ' },
-  bluetoothProfiles: { '001122334455': 'first-profile' }
+  bluetoothProfiles: { '001122334455': 'second-profile' }
 })
 assert.equal(model.preferredAudioNodeName(
   audioPreferences, 'output', { name: 'speakers' }, [{ name: 'headphones' }]

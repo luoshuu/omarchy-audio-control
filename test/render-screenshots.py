@@ -291,6 +291,18 @@ ShellRoot {
     property int catalogRevision: 1
     property var capabilities: ["pcm.probe", "pcm.set", "scenes", "groups", "diagnostics"]
     property var storeErrors: ({})
+    property var pipewireNodes: Pipewire.nodes ? Pipewire.nodes.values : []
+    property var activeRecordingLabels: []
+    property bool outputOverdrive: false
+    property bool compactDevices: true
+    property bool wheelAdjustsSliders: false
+    property bool settingsLoaded: true
+    property bool settingsWritable: true
+    property bool captureNotifications: true
+    property var scenes: stores.scenes.scenes
+    property bool scenesLoaded: true
+    property var recordingRouteLoopbacks: ({})
+    property var platformHints: ({ hidden: [], replaced: [] })
     property var stores: ({
       settings: {
         version: 1,
@@ -428,6 +440,12 @@ ShellRoot {
       return { generation: generation, id: node.id, serial: root.nodeSerialString(node) }
     }
     function changeNode(_node, _patch) { return true }
+    function call(method, params, onOk, onErr, settings) {
+      return request(method, params, function(result, err) {
+        if (err) { if (onErr) onErr(err) }
+        else if (onOk) onOk(result)
+      }, settings)
+    }
     function request(method, _params, callback) {
       if (typeof callback !== "function") return
       if (method === "pcm.read") {
