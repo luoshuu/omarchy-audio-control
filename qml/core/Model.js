@@ -297,6 +297,7 @@ const capturesSinkMonitor = node => tryOr(() => isTrueFlag(rawProps(node)["strea
 const microphoneRecordingStreams = streams => Array.isArray(streams) ? streams.filter(s => tryOr(() => {
   const p = rawProps(s)
   return !isTrueFlag(p["stream.monitor"]) && p["media.category"] !== "Monitor" && !isTrueFlag(p["stream.capture.sink"])
+    && !String(p["node.link-group"] || "").startsWith("filter-chain-")
 }, true)) : []
 function classifyAudioNodes(nodes, platformHints, outputs) {
   const values = isList(nodes) ? nodes : []

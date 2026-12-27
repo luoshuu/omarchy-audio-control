@@ -67,7 +67,8 @@ for (const owner of observers) owner.notificationsAvailable = true
 update([])
 const monitors = [
   { 'stream.monitor': 'true' }, { 'stream.monitor': '1' }, { 'media.category': 'Monitor' },
-  { 'stream.capture.sink': 'true' }, { 'stream.capture.sink': '1' }
+  { 'stream.capture.sink': 'true' }, { 'stream.capture.sink': '1' },
+  { 'node.link-group': 'filter-chain-2706-8' }
 ].map((properties, index) => ({
   name: `Desktop meter ${index}`, isStream: true, isSink: false, ready: true, audio: {}, properties
 }))
