@@ -1,7 +1,7 @@
 {
-  "buildId": "9699ad764da23b59b698de4d687cc0effca6c2467aff3655f0b9d4defe04dc51",
+  "buildId": "84b483628b53d83827ed41bfcc1a2c08eef548294da479e45a76ad8f797a6f82",
   "target": "x86_64-unknown-linux-gnu",
   "version": "0.1.0",
   "protocolVersion": 1,
-  "sha256": "7e3788b7b88c842efbc8c0450a66477e8c095ec275db6b1ed11183e6cb40ada4"
+  "sha256": "f21df7f13b6a043575d6198513553c3fca32ba0275939c9333a49cc37442d6b4"
 }

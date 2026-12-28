@@ -688,7 +688,7 @@ checkProperty('prop_input_peak_supported_null_sink_and_aux_positions', 10, 256, 
 })
 
 // ---------------------------------------------------------------------------
-// 11. microphoneRecordingStreams excludes monitors & sink captures
+// 11. Monitors, sink captures and passive filters must not hide real recorders.
 // ---------------------------------------------------------------------------
 
 checkProperty('prop_microphone_recording_streams_excludes_monitors_and_sink_captures', 11, 256, rng => {
@@ -698,7 +698,9 @@ checkProperty('prop_microphone_recording_streams_excludes_monitors_and_sink_capt
     app: rng.pick(['Firefox', 'firefox', 'Discord', 'OBS', 'cava']),
     streamMonitor: rng.pick(['', 'false', '0', 'true', '1']),
     mediaCategory: rng.pick(['', 'Capture', 'Monitor']),
-    captureSink: rng.pick(['', 'false', '0', 'true', '1'])
+    captureSink: rng.pick(['', 'false', '0', 'true', '1']),
+    filter: rng.pick(['none', 'passive', 'active', 'unrelated']),
+    group: `filter-chain-${rng.int(1, 999999)}-${rng.int(1, 999)}`
   }))
 }, items => {
   const streams = items.map(it => ({
@@ -709,6 +711,11 @@ checkProperty('prop_microphone_recording_streams_excludes_monitors_and_sink_capt
     audio: {},
     properties: {
       'application.name': it.app,
+      'media.class': 'Stream/Input/Audio',
+      'node.link-group': it.filter === 'none' ? '' : it.group,
+      'node.group': it.filter === 'unrelated' ? 'chat' : it.group,
+      'node.passive': it.filter !== 'active',
+      'node.virtual': '1',
       'stream.monitor': it.streamMonitor,
       'media.category': it.mediaCategory,
       'stream.capture.sink': it.captureSink
@@ -717,6 +724,7 @@ checkProperty('prop_microphone_recording_streams_excludes_monitors_and_sink_capt
   const filtered = Model.microphoneRecordingStreams(streams)
   const expectedNames = items
    .filter(it =>
+      it.filter !== 'passive' &&
       it.streamMonitor !== 'true' && it.streamMonitor !== '1' &&
       it.mediaCategory !== 'Monitor' &&
       it.captureSink !== 'true' && it.captureSink !== '1')
@@ -734,6 +742,8 @@ checkProperty('prop_microphone_recording_streams_excludes_monitors_and_sink_capt
     return Array.isArray(items) && items.every(it =>
       it && typeof it.name === 'string' && it.name.length > 0 &&
       apps.includes(it.app) &&
+      ['none', 'passive', 'active', 'unrelated'].includes(it.filter) &&
+      /^filter-chain-\d+-\d+$/.test(it.group) &&
       boolFlags.includes(it.streamMonitor) &&
       categories.includes(it.mediaCategory) &&
       boolFlags.includes(it.captureSink)

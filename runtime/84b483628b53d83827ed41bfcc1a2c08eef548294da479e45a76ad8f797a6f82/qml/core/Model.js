@@ -294,9 +294,17 @@ const inputPeakSupported = node => tryOr(() => {
   return !pos.length || pos.some(s => !/^AUX\d+$/i.test(s.charCodeAt(0) === 34 ? JSON.parse(s) : s))
 }, false)
 const capturesSinkMonitor = node => tryOr(() => isTrueFlag(rawProps(node)["stream.capture.sink"]), false)
+// A passive filter input can keep the peak meter (and the mic) alive by itself.
+// Only omit the module's generated capture stream. Keep ambiguous recorders visible.
+function isPassiveFilterInput(p) {
+  const group = p["node.link-group"]
+  return typeof group === "string" && group === p["node.group"] && /^filter-chain-[0-9]+-[0-9]+$/.test(group)
+    && p["media.class"] === "Stream/Input/Audio" && isTrueFlag(p["node.passive"]) && isTrueFlag(p["node.virtual"])
+}
 const microphoneRecordingStreams = streams => Array.isArray(streams) ? streams.filter(s => tryOr(() => {
   const p = rawProps(s)
   return !isTrueFlag(p["stream.monitor"]) && p["media.category"] !== "Monitor" && !isTrueFlag(p["stream.capture.sink"])
+    && !isPassiveFilterInput(p)
 }, true)) : []
 function classifyAudioNodes(nodes, platformHints, outputs) {
   const values = isList(nodes) ? nodes : []
