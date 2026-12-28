@@ -30,9 +30,9 @@ QtObject {
   readonly property string languageCatalogPath: catalogDir !== "" && language !== "en"
     ? catalogDir + "/" + language + ".json" : ""
 
-  readonly property var englishStrings: englishCatalogPath !== "" ? I18n.parseCatalog(englishFile.text()) : ({})
-  readonly property var baseStrings: baseCatalogPath !== "" ? I18n.parseCatalog(baseFile.text()) : ({})
-  readonly property var languageStrings: languageCatalogPath !== "" ? I18n.parseCatalog(languageCatalogFile.text()) : ({})
+  readonly property var englishStrings: englishFile.strings
+  readonly property var baseStrings: baseFile.strings
+  readonly property var languageStrings: languageCatalogFile.strings
   readonly property var strings: I18n.mergeCatalogs(englishStrings, baseStrings, languageStrings)
 
   function t(key, fallback) {
@@ -70,30 +70,26 @@ QtObject {
     onFileChanged: reload()
   }
 
-  property FileView englishFile: FileView {
-    path: root.englishCatalogPath
+  // The old bundle can disappear before the shell finishes reloading. Keep
+  // each layer's last good read, but never use it for another language.
+  component Catalog: FileView {
+    property string loadedPath: ""
+    property var lastGood: ({})
+    readonly property var strings: path && path === loadedPath ? lastGood : ({})
+    preload: true
     blockLoading: true
     blockAllReads: true
     watchChanges: true
     printErrors: false
     onFileChanged: reload()
+    onLoaded: {
+      const next = I18n.parseCatalog(text())
+      if (!Object.keys(next).length) return
+      lastGood = next
+      loadedPath = path
+    }
   }
-
-  property FileView baseFile: FileView {
-    path: root.baseCatalogPath
-    blockLoading: true
-    blockAllReads: true
-    watchChanges: true
-    printErrors: false
-    onFileChanged: reload()
-  }
-
-  property FileView languageCatalogFile: FileView {
-    path: root.languageCatalogPath
-    blockLoading: true
-    blockAllReads: true
-    watchChanges: true
-    printErrors: false
-    onFileChanged: reload()
-  }
+  property Catalog englishFile: Catalog { path: root.englishCatalogPath }
+  property Catalog baseFile: Catalog { path: root.baseCatalogPath }
+  property Catalog languageCatalogFile: Catalog { path: root.languageCatalogPath }
 }

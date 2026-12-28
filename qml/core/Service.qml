@@ -307,6 +307,43 @@ Item {
   }
 
   AudioRuntime { id: runtime }
+  // Omarchy's recursive plugin watch skips symlinked development checkouts.
+  // Watch the stable manifest, outside the build-specific runtime directory.
+  FileView {
+    id: releaseManifest
+    readonly property string directory: root.manifest && root.manifest.__sourceDir || ""
+    path: directory ? directory + "/manifest.json" : ""
+    watchChanges: true
+    printErrors: false
+    onFileChanged: {
+      reload()
+      updateDelay.attempts = 0
+      updateDelay.restart()
+    }
+  }
+  Timer {
+    id: updateDelay
+    property int attempts: 0
+    interval: 1000
+    onTriggered: {
+      if (root.destroying || !releaseManifest.directory || !root.manifest.entryPoints) return
+      if (updateCheck.running || (root.ready && root.busy)) return restart()
+      updateCheck.command = ["python3", "-B", releaseManifest.directory + "/packaging/build-release.py",
+        "--check-linked-update", releaseManifest.directory, root.manifest.entryPoints.service]
+      updateCheck.running = true
+    }
+  }
+  Process {
+    id: updateCheck
+    onExited: (code, status) => {
+      if (root.destroying || updateDelay.running || status !== 0) return
+      // Only a complete, changed, linked bundle can request a shell reload.
+      if (code === 0 && !(root.ready && root.busy))
+        Quickshell.execDetached(["omarchy-shell", "shell", "reloadPlugins"])
+      else if ((code === 0 || code === 1) && ++updateDelay.attempts < 10)
+        updateDelay.restart()
+    }
+  }
   FileView {
     id: platformAudioFile
     property bool missing: false

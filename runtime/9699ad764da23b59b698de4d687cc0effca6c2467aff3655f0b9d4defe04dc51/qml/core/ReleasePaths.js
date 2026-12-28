@@ -1,3 +1,3 @@
 // Generated release paths; edit the qml sources instead.
 var root = "../../../../"
-var buildId = "bb250eebbee5af1d11947702870a1aabe7a1345230709cee96320e0eec81b83c"
+var buildId = "9699ad764da23b59b698de4d687cc0effca6c2467aff3655f0b9d4defe04dc51"

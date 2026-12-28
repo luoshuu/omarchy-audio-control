@@ -117,6 +117,8 @@ omarchy-plugin-validate /tmp/omarchy-audio-release
 
 `./test/all` runs Rust formatting, Clippy, unit and property tests, QML/model/localization/platform-hint checks, helper script property tests, and packaging checks. CI also runs `qmllint` and isolated PipeWire, lifecycle, and upgrade tests under `test/integration/`. Assemble each release candidate in a fresh directory outside the checkout, then update the committed binary, `backend-release.json`, `manifest.json`, and `runtime/` bundle when runtime sources change.
 
+If your installed plugin is a symlink to a development checkout, replace `manifest.json` last. The running service watches that file and requests one plugin reload after the new bundle passes its file checks. It retries incomplete updates for about ten seconds. When upgrading from a build without this watcher, or after a longer interruption, finish the update, run `python3 packaging/build-release.py --check .` on the build host, then run `omarchy-shell shell reloadPlugins` on the desktop. This closes open shell panels.
+
 To test the backend outside the shell, run `scripts/audio-rust-backend install` (and `uninstall`) to manage an optional systemd user unit. When changing `audio-preferences.json` or the `default.compat` endpoint, coordinate with [Advanced Bluetooth Audio](https://github.com/luoshuu/omarchy-bluetooth-audio), which shares that contract.
 
 [MIT License](LICENSE) · More plugins: [omarchy-plugins](https://github.com/luoshuu/omarchy-plugins)

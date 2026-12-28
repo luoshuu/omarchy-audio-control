@@ -105,7 +105,20 @@ function localeSettings(code) {
 function parseCatalog(raw) {
   try {
     var parsed = JSON.parse(raw || "{}")
-    return (parsed && typeof parsed === "object" && !Array.isArray(parsed)) ? parsed : ({})
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return ({})
+    // A replacement is published as a whole. A malformed entry must not
+    // displace the previously loaded catalog while a file is being written.
+    for (var key of Object.keys(parsed)) {
+      if (key === "__proto__" || key === "constructor" || key === "prototype") return ({})
+      var value = parsed[key]
+      if (!isCatalogValue(value)) return ({})
+      if (typeof value !== "string") {
+        if (!own(value, "other")) return ({})
+        for (var form of Object.keys(value))
+          if (typeof value[form] !== "string" || !value[form]) return ({})
+      }
+    }
+    return parsed
   } catch (e) {
     return ({})
   }

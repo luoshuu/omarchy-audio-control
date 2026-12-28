@@ -44,6 +44,7 @@ function loadCatalog(code) {
   for (const code of EXPECTED_CATALOGS) {
     const raw = fs.readFileSync(path.join(I18N_DIR, code + '.json'), 'utf8')
     const catalog = JSON.parse(raw)
+    assert.deepEqual(I18n.parseCatalog(raw), catalog, `Rejected ${code}.json`)
     assert(catalog && typeof catalog === 'object' && !Array.isArray(catalog), `${code}.json must be a JSON object`)
 
     const keys = Object.keys(catalog).sort()
@@ -144,6 +145,8 @@ function loadCatalog(code) {
   assert.equal(I18n.baseLanguage('pt-BR'), 'pt')
   assert.equal(I18n.baseLanguage('es-ES'), 'es')
   assert.equal(I18n.baseLanguage('fr'), 'fr')
+  for (const bad of ['', '[1]', '{', '{"k":null}', '{"k":{"one":"x"}}', '{"k":{"other":3}}'])
+    assert.deepEqual(I18n.parseCatalog(bad), {})
 
   // RTL detection
   for (const rtl of ['ar', 'ar-AE', 'he', 'fa', 'ur']) assert.equal(I18n.isRightToLeft(rtl), true, rtl)
@@ -335,7 +338,8 @@ FloatingWindow {
 }
 `)
       fs.symlinkSync(path.join(shellDir, 'Commons'), path.join(tmp, 'Commons'), 'dir')
-      fs.symlinkSync(path.join(ROOT, 'qml'), path.join(tmp, 'pluginQml'), 'dir')
+      // Exercise catalog replacement without writing through a link into the checkout.
+      fs.cpSync(path.join(ROOT, 'qml'), path.join(tmp, 'pluginQml'), { recursive: true })
       const langFile = path.join(tmp, 'language')
       fs.writeFileSync(langFile, 'en\n')
 
@@ -552,6 +556,32 @@ ShellRoot {
       } else if (root.step === 7) {
         if (!root.check(AudioI18n.language === "pt-BR", "Expected pt-BR, got " + AudioI18n.language)) return
         if (!root.check(AudioI18n.formatNumber(44.1, 1) === "44,1", "pt-BR decimal: " + AudioI18n.formatNumber(44.1, 1))) return
+        root.setLang("en")
+      } else if (root.step === 8) {
+        writer.command = ["mv", AudioI18n.englishCatalogPath, AudioI18n.englishCatalogPath + ".old"]
+        writer.running = true
+      } else if (root.step === 9) {
+        if (!root.check(AudioI18n.tf("common.percent", "65") === "65%", "Lost percentage during catalog removal")) return
+        writer.command = ["sh", "-c", "echo '{' > \\"$1\\"", "test", AudioI18n.englishCatalogPath]
+        writer.running = true
+      } else if (root.step === 10) {
+        if (!root.check(AudioI18n.tf("common.percent", "65") === "65%", "Lost percentage on partial write")) return
+        writer.command = ["sed", "-i", "s/%1%/%1 pct/g", AudioI18n.englishCatalogPath + ".old"]
+        writer.running = true
+      } else if (root.step === 11) {
+        writer.command = ["mv", AudioI18n.englishCatalogPath + ".old", AudioI18n.englishCatalogPath]
+        writer.running = true
+      } else if (root.step === 12) {
+        if (!root.check(AudioI18n.tf("common.percent", "65") === "65 pct", "Did not adopt replacement catalog")) return
+        root.setLang("fr")
+      } else if (root.step === 13) {
+        writer.command = ["mv", AudioI18n.languageCatalogPath, AudioI18n.languageCatalogPath + ".old"]
+        writer.running = true
+      } else if (root.step === 14) {
+        if (!root.check(root.panelHero.meta === "Sortie indisponible", "Lost French on catalog removal")) return
+        root.setLang("da")
+      } else if (root.step === 15) {
+        if (!root.check(root.panelHero.meta === "Output unavailable", "Reused French for an unsupported language")) return
         console.log("I18N_QML_SUCCESS")
         Qt.quit()
       }
@@ -591,7 +621,7 @@ ShellRoot {
       for (const bad of ['I18N_QML_FAILURE', 'TypeError:', 'ReferenceError:', 'Binding loop']) {
         assert(!output.includes(bad), `Unexpected ${bad} in Quickshell output:\n${output}`)
       }
-      console.log('PASS: live Quickshell language switching, stable Hyprland window title, and physical stereo balance keys in LTR and RTL')
+      console.log('PASS: live language switching, catalog removal and recovery, stable Hyprland title, physical balance keys in LTR and RTL')
 
       // Also verify cold startup directly in RTL Arabic (OMARCHY_LANGUAGE_FILE="ar" before launch).
       fs.writeFileSync(langFile, 'ar\n')
