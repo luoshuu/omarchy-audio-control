@@ -70,13 +70,40 @@ class NativeBackendTests(unittest.TestCase):
     def prepare(self, machine='aarch64'):
         return launcher.prepare(self.root, machine=machine, cache_home=self.cache)
 
+    def write_release_metadata(self, path, machine, build_id=None):
+        target, _ = launcher.TARGETS[machine]
+        (self.root/'backend-release.json').write_text(json.dumps({
+            'buildId': build_id or self.source_id(self.root),
+            'target': target,
+            'sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
+        }))
+
     def test_matching_bundle_needs_no_compiler(self):
         binary = self.root/'bin/omarchy-audio-service'
         for machine in launcher.TARGETS:
             self.write_binary(binary, machine)
+            self.write_release_metadata(binary, machine)
             with patch.object(launcher.shutil, 'which', return_value=None):
                 self.assertEqual(self.prepare(machine), binary)
         self.cargo.assert_not_called()
+
+    def test_missing_or_corrupt_release_metadata_fails_closed(self):
+        bundled = self.root/'bin/omarchy-audio-service'
+        self.write_binary(bundled, 'aarch64')
+        for content in (None, '{corrupt json'):
+            with self.subTest(content=content):
+                meta = self.root/'backend-release.json'
+                if content is None:
+                    meta.unlink(missing_ok=True)
+                else:
+                    meta.write_text(content)
+                self.inspected.clear()
+                self.cargo.reset_mock()
+                with patch.object(launcher.shutil, 'which', return_value=None):
+                    with self.assertRaisesRegex(ValueError, 'Install Rust/Cargo'):
+                        self.prepare('aarch64')
+                self.assertNotIn(bundled, self.inspected)
+                self.cargo.assert_not_called()
 
     def test_foreign_bundle_is_never_executed_and_native_cache_is_reused(self):
         bundled = self.root/'bin/omarchy-audio-service'

@@ -48,8 +48,12 @@ def stop(process):
 with tempfile.TemporaryDirectory(prefix='audio-upgrade-') as temporary:
     work = Path(temporary)
     plugins = work/'plugins'
-    plugin = plugins/'plugin with spaces'
+    link = plugins/'plugin with spaces'
+    plugin = link if PREVIOUS else work/'development checkout'
     plugin.mkdir(parents=True)
+    if not PREVIOUS:
+        plugins.mkdir()
+        link.symlink_to(plugin, target_is_directory=True)
     candidate_info = json.loads((CANDIDATE/'backend-release.json').read_text())
     legacy = bool(PREVIOUS) and not json.loads((PREVIOUS/'manifest.json').read_text())['entryPoints'].get('service')
     previous_info = None if legacy else json.loads((PREVIOUS/'backend-release.json').read_text()) if PREVIOUS else candidate_info
@@ -105,14 +109,23 @@ with tempfile.TemporaryDirectory(prefix='audio-upgrade-') as temporary:
     }.items():
         (config/name).write_text(json.dumps(value)+'\n')
     original_documents = {path.name: path.read_bytes() for path in config.glob('audio-*.json')}
+    # Keep shell IPC and window placement inside this test's compositor.
+    commands = work/'commands'
+    commands.mkdir()
+    shell_ipc = commands/'omarchy-shell'
+    shell_ipc.write_text('#!/bin/sh\n[ "$*" = "shell reloadPlugins" ] || exit 1\n'
+                         'exec quickshell ipc -p "$XDG_RUNTIME_DIR/shell.qml" call upgrade reloadPlugins\n')
+    shell_ipc.chmod(0o755)
+    (commands/'hyprctl').symlink_to('/usr/bin/false')
     env = dict(os.environ, XDG_RUNTIME_DIR=temporary, PIPEWIRE_RUNTIME_DIR=temporary,
+               HOME=temporary, PATH=str(commands)+os.pathsep+os.environ['PATH'],
                PIPEWIRE_REMOTE='absent-upgrade-server', PULSE_SERVER='unix:'+str(work/'absent-pulse'),
                XDG_CONFIG_HOME=str(work/'config'), XDG_STATE_HOME=str(work/'state'),
                XDG_CACHE_HOME=str(work/'cache'), AUDIO_CONTROL_PRIVATE_RUNTIME_DIR=temporary,
                QT_QPA_PLATFORM='wayland', QT_QUICK_BACKEND='software', WAYLAND_DISPLAY='upgrade-wayland')
     for key in ('OMARCHY_AUDIO_HELPERS_DIR', 'OMARCHY_AUDIO_CONTROL_FILE', 'OMARCHY_AUDIO_PREFERENCES_FILE',
                 'OMARCHY_AUDIO_RULES_FILE', 'OMARCHY_AUDIO_SCENES_FILE', 'LISTEN_PID', 'LISTEN_FDS',
-                'HYPRLAND_INSTANCE_SIGNATURE'):
+                'HYPRLAND_INSTANCE_SIGNATURE', 'OMARCHY_LANGUAGE_FILE'):
         env.pop(key, None)
     env.update(DBUS_SESSION_BUS_ADDRESS='unix:path='+str(work/'bus'), NO_AT_BRIDGE='1', QT_NO_XDG_DESKTOP_PORTAL='1')
     bus_config = work/'bus.conf'
@@ -164,8 +177,23 @@ with tempfile.TemporaryDirectory(prefix='audio-upgrade-') as temporary:
         processes.append(shell)
         previous_build = previous_info['buildId'] if previous_info else None
         old = until(lambda: ready(previous_build))
+        if not PREVIOUS:
+            assert ipc('openMixer')
+            until(lambda: ipc('status')['mixerOpen'])
+            assert ipc('status')['percent'] == '%1%'
         install(CANDIDATE, retain_binary=bool(PREVIOUS) and not legacy)
-        assert ipc('rescan')
+        if PREVIOUS:
+            assert ipc('rescan')
+        else:
+            # A manifest can land before all of its files. The running mixer
+            # must keep its strings until a complete bundle can be loaded.
+            catalog = plugin/'qml/i18n/en.json'
+            catalog.rename(work/'en.json')
+            time.sleep(1.5)
+            waiting = ipc('status')
+            assert waiting['reloads'] == 0 and waiting['mixerOpen'] and waiting['percent'] == '%1%', waiting
+            (work/'en.json').rename(catalog)
+            until(lambda: ipc('status')['reloads'] == 1)
         if PREVIOUS and not legacy:
             def mismatch():
                 state = ipc('status')
@@ -177,6 +205,14 @@ with tempfile.TemporaryDirectory(prefix='audio-upgrade-') as temporary:
             replacement.replace(plugin/'bin/omarchy-audio-service')
         new = until(lambda: ready(candidate_info['buildId']), timeout=12)
         assert new['pid'] == old['pid'], 'Upgrade restarted the QML engine'
+        if not PREVIOUS:
+            assert new['percent'] == '%1%'
+            assert ipc('openMixer')
+            until(lambda: ipc('status')['mixerOpen'])
+            assert ipc('openAdvanced')
+            until(lambda: ipc('status')['advancedOpen'])
+            assert ipc('status')['reloads'] == 1
+            print('PASS: linked mixer retains percentages until a complete update and opens Advanced after one reload')
         if PREVIOUS and not legacy:
             assert new['info']['pid'] != old['info']['pid'], 'UI attached to the previous backend'
         assert ipc('disable')
@@ -199,6 +235,8 @@ with tempfile.TemporaryDirectory(prefix='audio-upgrade-') as temporary:
             rolled_back = until(lambda: ready(previous_build))
             assert rolled_back['pid'] == old['pid'], 'Rollback restarted the QML engine'
         assert ipc('disable')
+        if link.is_symlink():
+            link.unlink()
         shutil.rmtree(plugin)
         assert ipc('rescan')
         until(lambda: all(select.select([fd], [], [], 0)[0] for fd in daemons.values()), timeout=36)

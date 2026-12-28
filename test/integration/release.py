@@ -3,6 +3,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 
@@ -60,8 +61,20 @@ with tempfile.TemporaryDirectory(prefix='audio-release-test-') as temporary:
         nested_qml.write_bytes(original_qml)
     manifest_path = candidate/'manifest.json'
     manifest = json.loads(manifest_path.read_text())
+    linked = candidate.parent/'linked checkout'
+    linked.symlink_to(candidate, target_is_directory=True)
+
+    def update_status(directory, loaded='qml/core/Service.qml'):
+        return subprocess.run([sys.executable, '-B', directory/'packaging/build-release.py',
+                               '--check-linked-update', directory, loaded],
+                              capture_output=True, timeout=5).returncode
+
+    assert update_status(candidate) == 2, 'Regular installations use the host updater'
+    assert update_status(linked, manifest['entryPoints']['service']) == 2, 'Same build requested a reload'
+    assert update_status(linked) == 0, 'Complete linked release did not request a reload'
     bundled_source = candidate/manifest['entryPoints']['service']
     bundled_source.write_text(bundled_source.read_text()+'\n// Modified generated code\n')
+    assert update_status(linked) == 1, 'Partial linked release requested a reload'
     rejected(lambda: release.verify(candidate), 'Modified generated QML was accepted')
     bundled_source.write_bytes((root/'qml/core/Service.qml').read_bytes())
     manifest_path.write_text(json.dumps(dict(manifest, entryPoints={'service': 'qml/core/Service.qml'})))

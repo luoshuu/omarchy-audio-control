@@ -11,9 +11,13 @@ ShellRoot {
   property var surfaces: []
   property bool enabled: true
   property int buildMismatchCount: 0
+  property int reloadCount: 0
   property string loadError: ""
   function serviceFor(_id) { return client }
   function firstPartyServiceFor(_id) { return null }
+  function summon(id, payload) {
+    if (id === "ssupt.audio-control" && surfaces.length === 2) surfaces[1].open(payload)
+  }
   function unload() {
     for (var i = 0; i < surfaces.length; i++) surfaces[i].destroy()
     surfaces = []
@@ -69,6 +73,7 @@ ShellRoot {
   QtObject {
     id: testBar
     property color foreground: "#eeeeee"
+    property color background: "#222222"
     property color barForeground: foreground
     property color urgent: "#ff7777"
     property string fontFamily: "Sans"
@@ -80,19 +85,29 @@ ShellRoot {
     property var clickTargets: []
     property var activePopout: null
     property var shell: root
+    function requestPopout(item) { activePopout = item }
+    function releasePopout(item) { if (activePopout === item) activePopout = null }
   }
   IpcHandler {
     target: "upgrade"
     function status(): string {
       var manifest = registry.installedPlugins["ssupt.audio-control"]
+      var mixer = root.surfaces[0]
+      var advanced = root.surfaces[1]
       return JSON.stringify({ready: root.enabled && root.surfaces.length === 2 && !!manifest &&
           (!manifest.entryPoints.service || (!!root.client && root.client.ready)),
+        reloads: root.reloadCount, mixerOpen: !!mixer && !!mixer.opened,
+        advancedOpen: !!advanced && !!advanced.opened,
+        percent: mixer && typeof mixer.tr === "function" ? mixer.tr("common.percent", "") : "",
         info: root.client && root.client.client ? root.client.client.info : null,
         surfaces: root.surfaces.length, mismatches: root.buildMismatchCount,
         error: root.loadError, pid: Quickshell.processId,
         registryRevision: registry.registryRevision, scanning: registry.scanning})
     }
     function rescan(): void { root.rescan() }
+    function reloadPlugins(): void { root.reloadCount++; root.rescan() }
+    function openMixer(): void { root.surfaces[0].open() }
+    function openAdvanced(): void { root.surfaces[0].openAdvancedAudio() }
     function disable(): void { root.enabled = false; root.unload() }
     function enable(): void { root.enabled = true; root.load() }
     function quit(): void { Qt.quit() }

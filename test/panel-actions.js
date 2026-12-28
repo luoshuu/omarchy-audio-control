@@ -9,7 +9,7 @@ const serviceSource = fs.readFileSync(require.resolve('../qml/core/Service.qml')
 const micControllerSource = fs.readFileSync(
   require.resolve('../qml/microphone/AudioMicrophoneTestController.qml'), 'utf8')
 function node(id, mediaClass = 'Audio/Sink') {
-  return { id, ready: true, audio: { volume: .5, muted: false },
+  return { id, name: 'node_' + id, ready: true, audio: { volume: .5, muted: false },
     properties: { 'object.serial': String(id), 'node.name': 'node_' + id, 'media.class': mediaClass } }
 }
 function panel() {
@@ -17,7 +17,7 @@ function panel() {
   const requests = [], levels = []
   const context = {
     Model, nodes: [output, input, stream], sink: output, volumeSink: output, source: input,
-    audioStreams: [stream], recordingStreams: [], candidateSinks: [output], candidateSources: [input],
+    audioStreams: [stream], recordingStreams: [], candidateSinks: [output], candidateSources: [input], playbackRouteTargets: [output],
     displayAudioSinks: [output], displayAudioSources: [input],
     displayAudioStreams: [stream], displayRecordingStreams: [],
     preferredOutputName: '', preferredInputName: '',
@@ -30,7 +30,7 @@ function panel() {
     activeRecordingLabels: [], recordingApplicationCount: 0,
     defaultOutputError: '', defaultInputError: '', streamRouteSetError: '', interactionError: '',
     defaultSetPending: false, masterMutePending: false, pendingStreamRoute: null, streamOutputMenuOpen: false,
-    sceneController: { busy: false }, rulesStore: { busy: false }, outputGroups: { busy: false },
+    sceneController: { busy: false }, rulesStore: { busy: false, isPlatformHidden() { return false } }, outputGroups: { busy: false },
     interactionErrorTimer: { restart() {}, stop() {} },
     audioService: {
       ready: true, busy: false, transactionBusy: false,
@@ -46,6 +46,7 @@ function panel() {
   for (const match of source.matchAll(/^  function \w+\([^\n]*\) \{[\s\S]*?^  \}/gm))
     vm.runInContext(match[0], context)
   for (const [kind, name] of [
+    ['var', 'routeTargetIndex'],
     ['bool', 'routeMutationBusy'],
     ['bool', 'directDeviceMutationBusy'],
     ['bool', 'sceneMutationBusy'],

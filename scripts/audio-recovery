@@ -2,32 +2,17 @@
 
 # omarchy:summary=Open Omarchy's official audio recovery in a visible terminal
 # omarchy:group=audio
-
 set -euo pipefail
 
-if (( $# == 0 )); then
-  :
-elif (( $# == 1 )) && [[ $1 == --run ]]; then
-  :
-else
-  echo "Usage: audio-recovery" >&2
-  exit 1
-fi
-
+(( $# == 0 )) || [[ $# == 1 && $1 == --run ]] || { echo "Usage: audio-recovery" >&2; exit 1; }
 recovery_path=$(command -v -- omarchy-restart-audio)
 script_path=$(readlink -f -- "${BASH_SOURCE[0]}")
-script_dir=$(dirname -- "$script_path")
-source "$script_dir/.audio-common"
-
 if [[ ${1:-} == --run ]]; then
-  audio_acquire_mutation_lock \
-    "Another audio change is still finishing; recovery was not started" || exit 1
+  source "${script_path%/*}/.audio-common"
+  audio_acquire_mutation_lock "Another audio change is still finishing; recovery was not started" || exit 1
   exec -- "$recovery_path"
 fi
-
 launcher_path=$(command -v -- omarchy-launch-floating-terminal-with-presentation)
 printf -v launch_command '%q --run' "$script_path"
-
-# The official recovery may need to explain a stuck USB device or request
-# authorization for usbreset. Never hide that interaction inside the shell.
+# Official recovery may explain a stuck USB device or prompt for usbreset.
 exec -- "$launcher_path" "$launch_command"

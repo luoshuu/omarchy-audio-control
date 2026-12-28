@@ -1,9 +1,8 @@
 import QtQuick
 import Quickshell.Services.Pipewire
+import "../core"
 import "../core/Model.js" as Model
 
-// Explicit record/play controls; Rust supervises children and owns the private
-// in-memory clip. Closing this view discards it and never triggers playback.
 Item {
   id: root
   property var service: null
@@ -24,88 +23,92 @@ Item {
     ? "cancelling" : rawTestState
   readonly property string error: localError || String(job.error || "")
   readonly property bool microphoneMuted: isMicrophoneMuted()
-
-  function isMicrophoneMuted() {
-    try {
-      return !inputDeviceLive || !inputDevice || inputDevice.ready !== true
-        || !inputDevice.audio || inputDevice.audio.muted === true
-    } catch (_error) { return true }
-  }
   readonly property bool busy: pending || testState === "starting" || testState === "cancelling"
     || testState === "recording" || testState === "playing"
+  readonly property bool running: ["starting", "recording", "stopping", "playing", "cancelling"].includes(testState)
+  readonly property bool readyClip: testState === "ready"
   readonly property real level: microphoneMuted ? 0 : Math.max(0, Math.min(1, Number(peakMonitor.peak) || 0))
-  onRawTestStateChanged: if (!pending && (rawTestState === "idle" || rawTestState === "ready")) cancelPending = false
+  readonly property bool peakMonitorActive: sessionActive && testState === "recording"
+    && inputDeviceLive && Model.inputPeakSupported(inputDevice)
+  readonly property string description: error !== "" ? error
+    : testState === "recording" ? AudioI18n.tnf("micTest.recordingRemaining", Math.max(0, secondsRemaining), AudioI18n.formatNumber(Math.max(0, secondsRemaining)))
+    : ({
+      starting: AudioI18n.t("micTest.starting", "Starting the microphone test…"),
+      stopping: AudioI18n.t("micTest.stopping", "Finishing the partial recording…"),
+      cancelling: AudioI18n.t("micTest.cancelling", "Cleaning up the microphone test…"),
+      ready: AudioI18n.t("micTest.ready", "Private test clip ready. Play it back or discard it."),
+      playing: AudioI18n.t("micTest.playing", "Playing the private test clip through the current output.")
+    }[testState] || (microphoneMuted
+      ? AudioI18n.t("micTest.unmutePrompt", "Unmute the microphone before recording a test.")
+      : AudioI18n.t("micTest.idlePrompt", "Record five seconds from the current input, then choose when to play it back.")))
+  readonly property string icon: running ? "󰓛" : (readyClip ? "󰐊" : "󰑊")
+  readonly property string actionTooltip: testState === "stopping" || testState === "cancelling"
+    ? AudioI18n.t("micTest.tooltip.finishing", "Finishing microphone test")
+    : testState === "starting" ? AudioI18n.t("micTest.tooltip.cancel", "Cancel microphone test")
+    : running ? AudioI18n.t("micTest.tooltip.stopKeep", "Stop and keep microphone test")
+    : readyClip ? AudioI18n.t("micTest.tooltip.play", "Play microphone test")
+    : AudioI18n.t("micTest.tooltip.record", "Record five-second microphone test")
+  readonly property bool canAct: testState !== "stopping" && testState !== "cancelling"
+    && (running || readyClip || !microphoneMuted)
 
+  readonly property bool activeInput: inputDeviceLive && sessionActive
+  onRawTestStateChanged: if (!pending && (rawTestState === "idle" || rawTestState === "ready")) cancelPending = false
+  onInputDeviceChanged: if (rawTestState !== "idle" || pending) discard()
+  onActiveInputChanged: if (!activeInput && (rawTestState !== "idle" || pending)) discard()
+  Component.onDestruction: {
+    destroying = true
+    if (rawTestState !== "idle" || pending) discard()
+  }
+
+  function isMicrophoneMuted() {
+    return !inputDeviceLive || Model.readNodeMuted(inputDevice, true, service && service.ready ? service.outputs : null)
+  }
   function start(record) {
-    if (!service || !service.ready || pending) return
-    if (record && (microphoneMuted || !sessionActive)) return
-    var identity = record ? service.identityForNode(inputDevice) : null
+    if (!service || !service.ready || pending || (record && (microphoneMuted || !sessionActive))) return
+    let identity = record ? service.identityForNode(inputDevice) : null
     if (record && !identity) return
     pending = true
     pendingRecord = !!record
     cancelPending = false
     localError = ""
     secondsRemaining = record ? 5 : 0
-    service.request("microphone.start", { owner: owner, record: record, identity: identity }, function(_result, error) {
+    service.request("microphone.start", { owner, record, identity }, (_r, err) => {
       if (root.destroying) return
-      var wasCancelled = root.cancelPending
+      let wasCancelled = root.cancelPending
       root.pending = false
       root.cancelPending = false
-      if (error && wasCancelled && error.code === "cancelled") {
-        root.localError = ""
-      } else {
-        root.localError = error ? error.message : ""
-      }
+      root.localError = err && !(wasCancelled && err.code === "cancelled") ? err.message : ""
     })
   }
-  function stop(discard) {
-    if (!service || !service.ready) return
-    if (rawTestState === "idle" && !pending) return
+  function stop(discardClip) {
+    if (!service || !service.ready || (rawTestState === "idle" && !pending)) return
     if (pending || rawTestState === "starting") cancelPending = true
-    service.request("microphone.stop", { owner: owner, discard: discard }, function(_result, error) {
+    service.request("microphone.stop", { owner, discard: discardClip }, (_r, err) => {
       if (root.destroying) return
-      if (error) {
-        root.cancelPending = false
-        root.localError = error.message
-      } else {
-        root.localError = ""
-      }
+      if (err) root.cancelPending = false
+      root.localError = err ? err.message : ""
     })
-  }
-  function startRecording() { start(true) }
-  function play() { if (rawTestState === "ready" && !pending) start(false) }
-  function stopRecording() { stop(false) }
-  function cancel() {
-    stop(rawTestState === "recording" || (pending ? pendingRecord : rawTestState === "starting"))
   }
   function discard() { stop(true) }
   function activate() {
     if (testState === "cancelling") return
     if (rawTestState === "starting" || pending) {
-      if (!cancelPending) cancel()
+      if (!cancelPending) stop(pending ? pendingRecord : true)
       return
     }
-    if (rawTestState === "recording") stopRecording()
-    else if (rawTestState === "playing") cancel()
-    else if (rawTestState === "ready") play()
-    else startRecording()
+    if (rawTestState === "recording" || rawTestState === "playing") stop(false)
+    else start(rawTestState !== "ready")
   }
-  onInputDeviceChanged: if (rawTestState !== "idle" || pending) discard()
-  onInputDeviceLiveChanged: if (!inputDeviceLive && (rawTestState !== "idle" || pending)) discard()
-  onSessionActiveChanged: if (!sessionActive && (rawTestState !== "idle" || pending)) discard()
-  Component.onDestruction: {
-    destroying = true
-    if (rawTestState !== "idle" || pending) discard()
-  }
-  readonly property bool peakMonitorActive: root.sessionActive && root.testState === "recording"
-    && root.inputDeviceLive && Model.inputPeakSupported(root.inputDevice)
+
   PwNodePeakMonitor {
     id: peakMonitor
     node: root.peakMonitorActive ? root.inputDevice : null
     enabled: root.peakMonitorActive
   }
   Timer {
-    interval: 1000; repeat: true; running: root.testState === "recording"
+    interval: 1000
+    repeat: true
+    running: root.testState === "recording"
     onTriggered: root.secondsRemaining = Math.max(0, root.secondsRemaining - 1)
   }
 }

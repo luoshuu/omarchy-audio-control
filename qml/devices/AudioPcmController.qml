@@ -1,27 +1,22 @@
 import QtQuick
+import "../core"
 import "../core/Model.js" as Model
 
 Item {
   id: root
-
   property var service: null
   property bool active: false
-  readonly property bool available: !!service && service.ready
-    && (service.capabilities || []).indexOf("pcm.probe") !== -1
-  readonly property bool servicePcmBusy: !!service && !!service.snapshot
-    && service.snapshot.operation === "pcm.set"
+  readonly property bool available: !!service && service.ready && (service.capabilities || []).includes("pcm.probe")
+  readonly property bool servicePcmBusy: !!service && !!service.snapshot && service.snapshot.operation === "pcm.set"
   readonly property var liveDevices: available ? service.pcmDevices || [] : []
   readonly property var devices: {
-    var result = liveDevices.slice()
-    var names = result.map(function(device) { return device.name })
-    for (var name in saved) {
-      if (Model.hasOwn(saved, name) && names.indexOf(name) < 0)
-        result.push({name: name, label: name, identity: null})
-    }
-    for (var i = 0; i < pendingResets.length; i++) {
-      var pendingName = pendingResets[i]
-      if (names.indexOf(pendingName) < 0)
-        result.push({name: pendingName, label: pendingName, identity: null})
+    let result = liveDevices.slice()
+    let seen = Object.create(null)
+    for (let d of result) seen[d.name] = true
+    for (let name of Object.keys(saved).concat(pendingResets)) {
+      if (seen[name]) continue
+      seen[name] = true
+      result.push({ name, label: name, identity: null })
     }
     return result
   }
@@ -38,59 +33,49 @@ Item {
   onActiveChanged: if (active) read()
   onServicePcmBusyChanged: if (!servicePcmBusy) read()
   onAvailableChanged: {
-    if (available) read()
-    else {
-      saved = ({})
-      pendingResets = []
-      probed = ({})
-      loading = false
-      busy = false
-    }
+    if (available) return read()
+    saved = ({})
+    probed = ({})
+    pendingResets = []
+    loading = busy = false
   }
   onLiveDevicesChanged: {
-    var current = ({})
-    for (var i = 0; i < liveDevices.length; i++) {
-      var key = deviceKey(liveDevices[i])
-      if (Model.hasOwn(probed, key)) current[key] = probed[key]
-    }
+    let current = ({})
+    for (let d of liveDevices) if (Model.hasOwn(probed, deviceKey(d))) current[deviceKey(d)] = probed[deviceKey(d)]
     probed = current
   }
 
-  function deviceKey(device) {
-    var id = device.identity
-    return id ? id.generation + ":" + id.id + ":" + id.serial : ""
+  function deviceKey(d) { return d.identity ? d.identity.generation + ":" + d.identity.id + ":" + d.identity.serial : "" }
+  function modeKey(m) { return m ? m.rate + ":" + m.format : "auto" }
+  function modeLabel(m) {
+    let i18n = typeof AudioI18n !== "undefined" ? AudioI18n : null
+    let fmts = {
+      S16LE: i18n ? i18n.t("pcm.format.s16", "16-bit") : "16-bit",
+      S24LE: i18n ? i18n.t("pcm.format.s24", "24-bit packed") : "24-bit packed",
+      S24_32LE: i18n ? i18n.t("pcm.format.s24_32", "24-bit in 32 bits") : "24-bit in 32 bits",
+      S32LE: i18n ? i18n.t("pcm.format.s32", "32-bit") : "32-bit"
+    }
+    let rateText = i18n ? i18n.formatNumber(m.rate / 1000) : String(m.rate / 1000)
+    let fmtText = Model.mapValue(fmts, m.format, String(m.format || ""))
+    return i18n ? i18n.tf("pcm.modeLabel", rateText, fmtText) : (rateText + " kHz · " + fmtText)
   }
-  function modeKey(mode) {
-    return mode ? String(mode.rate) + ":" + mode.format : "auto"
-  }
-  function modeLabel(mode) {
-    var formats = {S16LE: "16-bit", S24LE: "24-bit packed",
-      S24_32LE: "24-bit in 32 bits", S32LE: "32-bit"}
-    return (mode.rate / 1000) + " kHz · " + Model.mapValue(formats, mode.format, String(mode.format || ""))
-  }
-  function modeFor(device) {
-    return Model.mapValue(saved, device.name, null)
-  }
-  function resetPending(device) {
-    return pendingResets.indexOf(device.name) !== -1
-  }
-  function options(device) {
-    var selected = modeFor(device)
-    var values = [{value: "auto", label: "Auto"}]
-    var modes = Model.mapValue(probed, deviceKey(device), [])
-    for (var i = 0; i < modes.length; i++)
-      values.push({value: modeKey(modes[i]), label: modeLabel(modes[i])})
-    if (selected && !modes.some(function(m) { return modeKey(m) === modeKey(selected) }))
-      values.push({value: modeKey(selected), label: modeLabel(selected)})
-    if (device.identity)
-      values.push({value: "probe", label: "Check supported formats", action: true})
+  function modeFor(d) { return Model.mapValue(saved, d.name, null) }
+  function resetPending(d) { return pendingResets.includes(d.name) }
+  function options(d) {
+    let i18n = typeof AudioI18n !== "undefined" ? AudioI18n : null
+    let selected = modeFor(d)
+    let modes = Model.mapValue(probed, deviceKey(d), [])
+    let values = [{ value: "auto", label: i18n ? i18n.t("pcm.auto", "Auto") : "Auto" }]
+      .concat(modes.map(m => ({ value: modeKey(m), label: modeLabel(m) })))
+    if (selected && !modes.some(m => modeKey(m) === modeKey(selected)))
+      values.push({ value: modeKey(selected), label: modeLabel(selected) })
+    if (d.identity) values.push({ value: "probe", label: i18n ? i18n.t("pcm.checkSupported", "Check supported formats") : "Check supported formats", action: true })
     return values
   }
   function read() {
     if (!active || !available || loading || servicePcmBusy) return
     loading = true
-    service.request("pcm.read", {includePending: true}, function(result, failure) {
-      if (root.destroying) return
+    service.call(root, "pcm.read", { includePending: true }, (result, failure) => {
       root.loading = false
       if (failure) {
         root.status = failure.message
@@ -99,47 +84,35 @@ Item {
         root.saved = result.overrides || result
         root.pendingResets = result.pendingResets || []
       }
-    }, {mutating: false})
+    }, { mutating: false })
   }
   function choose(device, key) {
     if (!available || busy || loading || service.transactionBusy) return
-    status = ""
-    statusIsError = false
-    if (key === "probe" && device.identity) {
-      busy = true
-      service.request("pcm.probe", {identity: device.identity}, function(modes, failure) {
-        if (root.destroying) return
-        root.busy = false
-        root.statusIsError = !!failure
-        if (failure) root.status = failure.message
-        else {
-          var next = Object.assign({}, root.probed)
-          next[root.deviceKey(device)] = modes
-          root.probed = next
-          root.status = modes.length > 0 ? "Choose a supported PCM format"
-            : "No supported PCM formats were found"
-        }
-      }, {mutating: false})
-      return
-    }
-    var mode = null
-    if (key === "auto") {
-      if (!modeFor(device) && !resetPending(device)) return
-    } else {
-      var choices = Model.mapValue(probed, deviceKey(device), [])
-      mode = choices.find(function(choice) { return root.modeKey(choice) === key })
-      if (!mode) return
-    }
+    let probe = key === "probe" && device.identity
+    let mode = key === "auto" ? null : Model.mapValue(probed, deviceKey(device), []).find(c => root.modeKey(c) === key)
+    if (!probe && (key === "auto" ? (!modeFor(device) && !resetPending(device)) : !mode)) return
+    let i18n = typeof AudioI18n !== "undefined" ? AudioI18n : null
     busy = true
-    status = "Restarting WirePlumber to apply the PCM setting"
-    service.request("pcm.set", {name: device.name, identity: device.identity, mode: mode},
-      function(result, failure) {
-        if (root.destroying) return
-        root.busy = false
-        root.statusIsError = !!failure || result.outcome !== "applied"
-        root.status = failure ? failure.message : result.message
-          || (mode === null ? "PCM reset to Auto" : "PCM setting applied")
-        root.read()
-      }, {timeout: 30000})
+    statusIsError = false
+    status = probe ? "" : (i18n ? i18n.t("pcm.restarting", "Restarting WirePlumber to apply the PCM setting") : "Restarting WirePlumber to apply the PCM setting")
+    if (probe) return service.call(root, "pcm.probe", { identity: device.identity }, (modes, err) => {
+      root.busy = false
+      root.statusIsError = !!err
+      if (err) root.status = err.message
+      else {
+        root.probed = Object.assign({}, root.probed, { [root.deviceKey(device)]: modes })
+        root.status = modes.length
+          ? (i18n ? i18n.t("pcm.chooseSupported", "Choose a supported PCM format") : "Choose a supported PCM format")
+          : (i18n ? i18n.t("pcm.noneFound", "No supported PCM formats were found") : "No supported PCM formats were found")
+      }
+    }, { mutating: false })
+    service.call(root, "pcm.set", { name: device.name, identity: device.identity, mode }, (res, err) => {
+      root.busy = false
+      root.statusIsError = !!err || res.outcome !== "applied"
+      root.status = err ? err.message : res.message || (mode === null
+        ? (i18n ? i18n.t("pcm.resetApplied", "PCM reset to Auto") : "PCM reset to Auto")
+        : (i18n ? i18n.t("pcm.settingApplied", "PCM setting applied") : "PCM setting applied"))
+      root.read()
+    }, { timeout: 30000 })
   }
 }

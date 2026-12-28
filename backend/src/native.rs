@@ -4,12 +4,12 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, MutexGuard,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::Duration;
 
-use crate::protocol::{Failure, Result};
+use crate::protocol::{OptExt, ResExt, Result, fail, unknown};
 use pipewire as pw;
 use pw::spa;
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,11 @@ pub(crate) mod profiles;
 use audio::{patch_pod, read_audio, route_for};
 
 type Properties = BTreeMap<String, String>;
+
+pub(crate) const REV_CATALOG: usize = 0;
+pub(crate) const REV_LINKS: usize = 1;
+pub(crate) const REV_DEVICES: usize = 2;
+pub(crate) const REV_METADATA: usize = 3;
 
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,6 +49,62 @@ pub struct Node {
     pub properties: Properties,
     pub state: String,
     pub audio: Audio,
+}
+impl Node {
+    pub fn prop(&self, key: &str) -> Option<&str> {
+        self.properties.get(key).map(String::as_str)
+    }
+    pub fn prop_eq(&self, key: &str, value: &str) -> bool {
+        self.prop(key) == Some(value)
+    }
+    pub fn prop_bool(&self, key: &str) -> bool {
+        matches!(self.prop(key), Some("true" | "1"))
+    }
+    pub fn prop_u32(&self, key: &str) -> Option<u32> {
+        self.prop(key)?.parse().ok()
+    }
+    pub fn prop_i32(&self, key: &str) -> Option<i32> {
+        self.prop(key)?.parse().ok()
+    }
+    pub fn class(&self) -> &str {
+        self.prop("media.class").unwrap_or("")
+    }
+    pub fn is_bluez_loopback(&self) -> bool {
+        self.prop_bool("bluez5.loopback")
+    }
+    pub fn is_monitor_endpoint(&self) -> bool {
+        self.name.ends_with(".monitor")
+            || self
+                .prop("device.class")
+                .is_some_and(|v| v.eq_ignore_ascii_case("monitor"))
+    }
+    pub fn is_fallback_output(&self) -> bool {
+        self.name == "auto_null" || self.prop_bool("wireplumber.is-fallback")
+    }
+    pub fn identity(&self, graph: &Graph) -> Identity {
+        Identity {
+            generation: graph.generation.clone(),
+            id: self.id,
+            serial: self.serial.clone(),
+        }
+    }
+    pub fn stereo(&self) -> Option<(usize, usize)> {
+        let pos = |ch| self.audio.channels.iter().position(|&c| c == ch);
+        match (pos(3), pos(4)) {
+            (Some(l), Some(r)) if l.max(r) < self.audio.volumes.len() => Some((l, r)),
+            _ if self.audio.volumes.len() == 2 => Some((0, 1)),
+            _ => None,
+        }
+    }
+    pub(crate) fn apply_balance(&self, volumes: &mut [f64], bal: f64) -> bool {
+        let Some((l, r)) = self.stereo() else {
+            return false;
+        };
+        let peak = volumes[l].max(volumes[r]);
+        volumes[l] = peak * if bal > 0.0 { 1.0 - bal } else { 1.0 };
+        volumes[r] = peak * if bal < 0.0 { 1.0 + bal } else { 1.0 };
+        true
+    }
 }
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -67,6 +128,14 @@ pub struct Device {
     pub revision: u64,
     pub properties: Properties,
 }
+impl Device {
+    pub fn prop(&self, key: &str) -> Option<&str> {
+        self.properties.get(key).map(String::as_str)
+    }
+    pub fn serial(&self) -> Option<&str> {
+        self.prop("object.serial").filter(|s| !s.is_empty())
+    }
+}
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Link {
@@ -89,6 +158,9 @@ pub struct Graph {
     pub sequence: u64,
     #[serde(skip)]
     pub server_cookie: Option<u32>,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub revs: [u64; 4],
     pub version: String,
     pub generation: String,
     pub revision: u64,
@@ -102,13 +174,41 @@ pub struct Graph {
     pub metadata_ids: BTreeMap<String, u32>,
     pub error: String,
 }
+impl Graph {
+    pub(crate) fn live_links(&self) -> impl Iterator<Item = &Link> {
+        self.links
+            .values()
+            .filter(|l| matches!(l.state.as_str(), "Active" | "Paused"))
+    }
+    pub(crate) fn bump(&mut self, i: usize) {
+        self.revs[i] = self.revs[i].wrapping_add(1).max(1);
+        if i >= REV_DEVICES {
+            self.revs[REV_CATALOG] = self.revs[REV_CATALOG].wrapping_add(1).max(1);
+        }
+    }
+}
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Identity {
     pub generation: String,
     pub id: u32,
     pub serial: String,
+}
+impl Identity {
+    fn validate_graph(&self, graph: &Graph) -> Result<()> {
+        if graph.ready && graph.connected && graph.generation == self.generation {
+            Ok(())
+        } else {
+            fail(
+                "stale_graph",
+                "Audio graph changed; refresh before retrying",
+            )
+        }
+    }
+    pub(crate) fn matches(&self, node: &Node) -> bool {
+        self.id == node.id && self.serial == node.serial
+    }
 }
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -117,24 +217,40 @@ pub struct AudioPatch {
     pub volumes: Option<Vec<f64>>,
 }
 
-struct Command {
-    identity: Identity,
-    patch: AudioPatch,
-    guard: Option<profiles::Guard>,
-    completion: Completion,
+impl AudioPatch {
+    pub(crate) fn mute(muted: Option<bool>) -> Self {
+        Self {
+            muted,
+            volumes: None,
+        }
+    }
+    pub(crate) fn levels(volumes: Vec<f64>) -> Self {
+        Self {
+            muted: Some(true),
+            volumes: Some(volumes),
+        }
+    }
 }
+
 struct Completion {
     reply: oneshot::Sender<Result<()>>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
+type Operation = Box<dyn FnOnce(&Graph, &Proxies) -> Result<()> + Send>;
 enum Message {
-    Patch(Command),
-    Metadata(metadata::Command),
-    Port(ports::Command),
-    Profile(profiles::Command),
+    Run(Operation, Completion),
     Stop,
 }
 type SenderSlot = Arc<Mutex<Option<pw::channel::Sender<Message>>>>;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+fn quit(loop_weak: &pw::main_loop::MainLoopWeak) {
+    if let Some(l) = loop_weak.upgrade() {
+        l.quit();
+    }
+}
 
 struct Inner {
     sender: SenderSlot,
@@ -145,15 +261,10 @@ struct Inner {
 impl Drop for Inner {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::Relaxed);
-        if let Some(sender) = self
-            .sender
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
+        if let Some(sender) = lock(&self.sender).as_ref() {
             let _ = sender.send(Message::Stop);
         }
-        if let Some(thread) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(thread) = lock(&self.thread).take() {
             let _ = thread.join();
         }
     }
@@ -166,8 +277,7 @@ pub struct Handle {
 impl Handle {
     pub fn start() -> std::io::Result<Self> {
         let (tx, state) = watch::channel(Arc::new(Graph::default()));
-        let sender = Arc::new(Mutex::new(None));
-        let stopping = Arc::new(AtomicBool::new(false));
+        let (sender, stopping) = (Arc::new(Mutex::new(None)), Arc::new(AtomicBool::new(false)));
         let inner = Arc::new(Inner {
             sender: sender.clone(),
             stopping: stopping.clone(),
@@ -180,7 +290,7 @@ impl Handle {
                 pw::init();
                 while !stopping.load(Ordering::Relaxed) {
                     let result = session(tx.clone(), sender.clone(), stopping.clone());
-                    *sender.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    *lock(&sender) = None;
                     let mut disconnected = Graph {
                         sequence: next_graph_sequence(),
                         ..Graph::default()
@@ -197,7 +307,7 @@ impl Handle {
                     }
                 }
             })?;
-        *inner.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread);
+        *lock(&inner.thread) = Some(thread);
         Ok(Self { inner, state })
     }
     pub fn subscribe(&self) -> watch::Receiver<Arc<Graph>> {
@@ -205,6 +315,69 @@ impl Handle {
     }
     pub fn snapshot(&self) -> Arc<Graph> {
         self.state.borrow().clone()
+    }
+    async fn wait_loop<T>(
+        state: &mut watch::Receiver<Arc<Graph>>,
+        disconnect_msg: &str,
+        mut check: impl FnMut(&Graph) -> Result<Option<T>>,
+    ) -> Result<T> {
+        loop {
+            let graph = state.borrow_and_update().clone();
+            if let Some(value) = check(&graph)? {
+                return Ok(value);
+            }
+            state.changed().await.map_unknown(disconnect_msg)?;
+        }
+    }
+    pub(crate) async fn wait_graph<T>(
+        &self,
+        duration: Duration,
+        timeout_msg: &str,
+        disconnect_msg: &str,
+        check: impl FnMut(&Graph) -> Result<Option<T>>,
+    ) -> Result<T> {
+        let mut state = self.subscribe();
+        tokio::time::timeout(duration, Self::wait_loop(&mut state, disconnect_msg, check))
+            .await
+            .map_unknown(timeout_msg)?
+    }
+    async fn send_and_wait(
+        &self,
+        apply: impl FnOnce(&Graph, &Proxies) -> Result<()> + Send + 'static,
+        disconnect_msg: &str,
+        timeout_msg: &str,
+        mut confirmed: impl FnMut(&Graph) -> Result<bool>,
+    ) -> Result<()> {
+        let permit = self
+            .inner
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .map_fail("busy", "Native command queue is full")?;
+        let sender = lock(&self.inner.sender)
+            .clone()
+            .or_fail("disconnected", "PipeWire is unavailable")?;
+        let (reply, receive) = oneshot::channel();
+        let mut state = self.subscribe();
+        sender
+            .send(Message::Run(
+                Box::new(apply),
+                Completion {
+                    reply,
+                    _permit: permit,
+                },
+            ))
+            .map_fail("disconnected", "PipeWire is unavailable")?;
+        drop(sender);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            receive.await.map_unknown(disconnect_msg)??;
+            Self::wait_loop(&mut state, disconnect_msg, |g| {
+                Ok(confirmed(g)?.then_some(()))
+            })
+            .await
+        })
+        .await
+        .map_unknown(timeout_msg)?
     }
     pub async fn patch(&self, identity: Identity, patch: AudioPatch) -> Result<()> {
         self.patch_guarded(identity, patch, None).await
@@ -222,91 +395,42 @@ impl Handle {
                 return Ok(());
             }
         }
-        let permit = self
-            .inner
-            .permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Failure::new("busy", "Native command queue is full"))?;
         validate_identity(&self.snapshot(), &identity)?;
         validate_patch(&patch)?;
-        let (reply, receive) = oneshot::channel();
-        let sender = self
-            .inner
-            .sender
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .ok_or_else(|| Failure::new("disconnected", "PipeWire is unavailable"))?;
-        let mut state = self.subscribe();
-        let expected_identity = identity.clone();
-        let expected_patch = patch.clone();
-        sender
-            .send(Message::Patch(Command {
-                identity,
-                patch,
-                guard: guard.clone(),
-                completion: Completion {
-                    reply,
-                    _permit: permit,
-                },
-            }))
-            .map_err(|_| Failure::new("disconnected", "PipeWire is unavailable"))?;
-        drop(sender);
-        tokio::time::timeout(Duration::from_secs(3), async {
-            receive
-                .await
-                .map_err(|_| Failure::unknown("PipeWire disconnected during the command"))??;
-            loop {
-                let graph = state.borrow_and_update().clone();
-                validate_identity(&graph, &expected_identity)
-                    .map_err(|_| Failure::unknown("Audio node changed during the operation"))?;
-                if let Some(guard) = &guard {
-                    match guard.inspect(&graph) {
+        let (expected_id, expected_patch, check_guard) =
+            (identity.clone(), patch.clone(), guard.clone());
+        self.send_and_wait(
+            move |graph, proxies| apply_patch(graph, proxies, &identity, &patch, guard.as_ref()),
+            "PipeWire disconnected during the command",
+            "Audio change was not confirmed by PipeWire",
+            move |graph| {
+                validate_identity(graph, &expected_id)
+                    .map_unknown("Audio node changed during the operation")?;
+                if let Some(g) = &check_guard {
+                    match g.inspect(graph) {
                         Ok(_) => (),
-                        Err(error) if error.code == "busy" => {
-                            state.changed().await.map_err(|_| {
-                                Failure::unknown("Audio disconnected during restoration")
-                            })?;
-                            continue;
-                        }
-                        Err(_) => {
-                            return Err(Failure::unknown(
-                                "Audio profile changed during restoration",
-                            ));
-                        }
+                        Err(e) if e.code == "busy" => return Ok(false),
+                        Err(_) => return unknown("Audio profile changed during restoration"),
                     }
                 }
-                if verify_patch(&graph, &expected_identity, &expected_patch).is_ok() {
-                    return Ok(());
-                }
-                state
-                    .changed()
-                    .await
-                    .map_err(|_| Failure::unknown("PipeWire disconnected during the command"))?;
-            }
-        })
+                Ok(verify_patch(graph, &expected_id, &expected_patch).is_ok())
+            },
+        )
         .await
-        .map_err(|_| Failure::unknown("Audio change was not confirmed by PipeWire"))?
     }
 }
 
 pub fn validate_identity<'a>(graph: &'a Graph, identity: &Identity) -> Result<&'a Node> {
-    if !graph.ready || !graph.connected || graph.generation != identity.generation {
-        return Err(Failure::new(
-            "stale_graph",
-            "Audio graph changed; refresh before retrying",
-        ));
-    }
+    identity.validate_graph(graph)?;
     graph
         .nodes
         .get(&identity.id)
-        .filter(|node| !identity.serial.is_empty() && node.serial == identity.serial)
-        .ok_or_else(|| Failure::new("stale_node", "Audio device or stream has been replaced"))
+        .filter(|n| !identity.serial.is_empty() && n.serial == identity.serial)
+        .or_fail("stale_node", "Audio device or stream has been replaced")
 }
 fn validate_patch(patch: &AudioPatch) -> Result<()> {
     if patch.muted.is_none() && patch.volumes.is_none() {
-        return Err(Failure::new("invalid_params", "Empty audio change"));
+        return fail("invalid_params", "Empty audio change");
     }
     if let Some(volumes) = &patch.volumes {
         if volumes.is_empty()
@@ -315,7 +439,7 @@ fn validate_patch(patch: &AudioPatch) -> Result<()> {
                 .iter()
                 .any(|v| !v.is_finite() || !(0.0..=1.5).contains(v))
         {
-            return Err(Failure::new("invalid_params", "Invalid channel volumes"));
+            return fail("invalid_params", "Invalid channel volumes");
         }
     }
     Ok(())
@@ -326,8 +450,8 @@ fn copy_props(props: Option<&spa::utils::dict::DictRef>) -> Properties {
         .into_iter()
         .flat_map(|p| p.iter())
         .take(512)
-        .filter(|(key, value)| key.len() <= 128 && value.len() <= 2048)
-        .map(|(key, value)| (key.into(), value.into()))
+        .filter(|(k, v)| k.len() <= 128 && v.len() <= 2048)
+        .map(|(k, v)| (k.into(), v.into()))
         .collect()
 }
 fn next_graph_sequence() -> u64 {
@@ -357,37 +481,353 @@ fn publish(graph: &Rc<RefCell<Graph>>, tx: &watch::Sender<Arc<Graph>>) {
 }
 fn update_node(node: &mut Node, props: Properties) {
     node.properties = props;
-    node.name = node
-        .properties
-        .get("node.name")
-        .cloned()
-        .unwrap_or_default();
-    node.serial = node
-        .properties
-        .get("object.serial")
-        .cloned()
-        .unwrap_or_default();
+    node.name = node.prop("node.name").unwrap_or("").into();
+    node.serial = node.prop("object.serial").unwrap_or("").into();
 }
 
-struct OwnedNode {
-    _listener: pw::node::NodeListener,
-    node: pw::node::Node,
-}
-struct OwnedMetadata {
-    _listener: pw::metadata::MetadataListener,
-    metadata: pw::metadata::Metadata,
-    name: String,
-}
-struct OwnedLink {
-    _listener: pw::link::LinkListener,
-    _link: pw::link::Link,
-}
 #[derive(Default)]
 struct Proxies {
-    nodes: BTreeMap<u32, OwnedNode>,
-    metadata: BTreeMap<u32, OwnedMetadata>,
+    nodes: BTreeMap<u32, (pw::node::Node, pw::node::NodeListener)>,
+    metadata: BTreeMap<
+        u32,
+        (
+            pw::metadata::Metadata,
+            pw::metadata::MetadataListener,
+            String,
+        ),
+    >,
     devices: BTreeMap<u32, OwnedDevice>,
-    links: BTreeMap<u32, OwnedLink>,
+    links: BTreeMap<u32, (pw::link::Link, pw::link::LinkListener)>,
+}
+
+fn apply_patch(
+    graph: &Graph,
+    proxies: &Proxies,
+    identity: &Identity,
+    patch: &AudioPatch,
+    guard: Option<&profiles::Guard>,
+) -> Result<()> {
+    let node = validate_identity(graph, identity)?;
+    validate_patch(patch)?;
+    if let Some(guard) = guard {
+        guard.inspect(graph)?;
+    }
+    if node
+        .prop_u32("device.id")
+        .and_then(|id| graph.devices.get(&id))
+        .is_some_and(|d| d.param_request.is_some())
+    {
+        return fail("busy", "Audio route is updating");
+    }
+    let route = route_for(graph, node);
+    let data = patch_pod(patch, route.map(|(_, r)| r))?;
+    let pod =
+        spa::pod::Pod::from_bytes(&data).or_fail("encoding_error", "Invalid audio properties")?;
+    if let Some((device_id, _)) = route {
+        proxies
+            .devices
+            .get(&device_id)
+            .or_fail("stale_node", "Audio device disappeared")?
+            .device
+            .set_param(spa::param::ParamType::Route, 0, pod);
+    } else {
+        proxies
+            .nodes
+            .get(&identity.id)
+            .or_fail("stale_node", "Audio node disappeared")?
+            .0
+            .set_param(spa::param::ParamType::Props, 0, pod);
+    }
+    Ok(())
+}
+
+type Global<'a> = pw::registry::GlobalObject<&'a spa::utils::dict::DictRef>;
+struct SessionCtx {
+    graph: Rc<RefCell<Graph>>,
+    proxies: std::rc::Weak<RefCell<Proxies>>,
+    tx: watch::Sender<Arc<Graph>>,
+    core: pw::core::CoreWeak,
+    main_loop: pw::main_loop::MainLoopWeak,
+    device_syncs: Rc<RefCell<BTreeMap<i32, u32>>>,
+}
+impl SessionCtx {
+    fn publish(&self) {
+        publish(&self.graph, &self.tx);
+    }
+    fn bind_global(self: &Rc<Self>, registry: &pw::registry::RegistryRc, global: &Global<'_>) {
+        let id = global.id;
+        {
+            let g = self.graph.borrow();
+            if g.nodes.len() + g.devices.len() + g.links.len() + g.metadata.len() >= 8192 {
+                return;
+            }
+        }
+        use pw::types::ObjectType;
+        match global.type_ {
+            ObjectType::Node => {
+                if let Ok(node) = registry.bind(global) {
+                    self.bind_node(id, node, copy_props(global.props));
+                }
+            }
+            ObjectType::Metadata => {
+                let name = copy_props(global.props)
+                    .remove("metadata.name")
+                    .unwrap_or_default();
+                if !name.is_empty() && name.len() <= 128 {
+                    if let Ok(meta) = registry.bind(global) {
+                        self.bind_metadata(id, meta, name);
+                    }
+                }
+            }
+            ObjectType::Device => {
+                if let Ok(device) = registry.bind(global) {
+                    self.bind_device(id, device, copy_props(global.props));
+                }
+            }
+            ObjectType::Link => {
+                if let Ok(link) = registry.bind(global) {
+                    self.bind_link(id, link);
+                }
+            }
+            _ => return,
+        }
+        self.publish();
+    }
+    fn bind_node(self: &Rc<Self>, id: u32, node: pw::node::Node, props: Properties) {
+        let mut snap = Node {
+            id,
+            ..Node::default()
+        };
+        update_node(&mut snap, props);
+        {
+            let mut g = self.graph.borrow_mut();
+            g.nodes.insert(id, snap);
+            g.bump(REV_CATALOG);
+        }
+        let (c1, c2) = (self.clone(), self.clone());
+        let listener = node
+            .add_listener_local()
+            .info(move |info| {
+                let mut g = c1.graph.borrow_mut();
+                let mut cat = false;
+                if let Some(node) = g.nodes.get_mut(&id) {
+                    let mask =
+                        pw::node::NodeChangeMask::from_bits_truncate(info.as_raw().change_mask);
+                    if (mask.contains(pw::node::NodeChangeMask::PROPS) && info.props().is_some())
+                        || node.properties.is_empty()
+                    {
+                        let next = copy_props(info.props());
+                        if next != node.properties {
+                            update_node(node, next);
+                            cat = true;
+                        }
+                    }
+                    let was_empty = node.state.is_empty();
+                    node.state = format!("{:?}", info.state());
+                    cat |= was_empty != node.state.is_empty();
+                }
+                if cat {
+                    g.bump(REV_CATALOG);
+                }
+                drop(g);
+                c1.publish();
+            })
+            .param(move |_, param, _, _, pod| {
+                if let Some(pod) = pod.filter(|_| param == spa::param::ParamType::Props) {
+                    if let Some(node) = c2.graph.borrow_mut().nodes.get_mut(&id) {
+                        read_audio(&mut node.audio, pod);
+                    }
+                    c2.publish();
+                }
+            })
+            .register();
+        node.subscribe_params(&[spa::param::ParamType::Props]);
+        if let Some(p) = self.proxies.upgrade() {
+            p.borrow_mut().nodes.insert(id, (node, listener));
+        }
+    }
+    fn bind_metadata(self: &Rc<Self>, id: u32, meta: pw::metadata::Metadata, name: String) {
+        {
+            let mut g = self.graph.borrow_mut();
+            g.metadata_ids.insert(name.clone(), id);
+            g.metadata.insert(name.clone(), BTreeMap::new());
+            g.bump(REV_METADATA);
+        }
+        let (c, n) = (self.clone(), name.clone());
+        let listener = meta
+            .add_listener_local()
+            .property(move |subject, key, type_, value| {
+                {
+                    let mut g = c.graph.borrow_mut();
+                    if g.metadata_ids.get(&n) != Some(&id) {
+                        return 0;
+                    }
+                    let store = g.metadata.entry(n.clone()).or_default();
+                    let mut changed = false;
+                    match (key, value) {
+                        (Some(k), Some(v))
+                            if k.len() <= 256 && v.len() <= 16384 && store.len() < 8192 =>
+                        {
+                            let mv = MetadataValue {
+                                subject,
+                                key: k.into(),
+                                value: v.into(),
+                                type_: type_.unwrap_or("").into(),
+                            };
+                            changed = store.insert(format!("{subject}:{k}"), mv.clone()).as_ref()
+                                != Some(&mv);
+                        }
+                        (Some(k), None) => {
+                            changed = store.remove(&format!("{subject}:{k}")).is_some();
+                        }
+                        (None, _) => {
+                            let before = store.len();
+                            store.retain(|_, v| v.subject != subject);
+                            changed = store.len() != before;
+                        }
+                        _ => (),
+                    }
+                    if changed {
+                        g.bump(REV_METADATA);
+                    }
+                }
+                c.publish();
+                0
+            })
+            .register();
+        if let Some(p) = self.proxies.upgrade() {
+            p.borrow_mut().metadata.insert(id, (meta, listener, name));
+        }
+    }
+    fn update_device(
+        &self,
+        id: u32,
+        check_ready: bool,
+        update: impl FnOnce(&mut OwnedDevice, &mut Device) -> Option<bool>,
+    ) {
+        let Some(proxies) = self.proxies.upgrade() else {
+            return;
+        };
+        {
+            let mut ps = proxies.borrow_mut();
+            let mut g = self.graph.borrow_mut();
+            if let (Some(dev), Some(snap)) = (ps.devices.get_mut(&id), g.devices.get_mut(&id)) {
+                match update(dev, snap) {
+                    None => return,
+                    Some(true) => g.bump(REV_DEVICES),
+                    Some(false) => (),
+                }
+            }
+        }
+        if let Some(core) = self.core.upgrade() {
+            if !refresh(id, &proxies, &self.graph, &core, &self.device_syncs) {
+                return quit(&self.main_loop);
+            }
+        }
+        if check_ready {
+            self.check_ready(false);
+        }
+        self.publish();
+    }
+    fn check_ready(&self, initial: bool) {
+        let mut g = self.graph.borrow_mut();
+        let ready = g.devices.values().all(|d| d.param_request.is_none());
+        if (initial || ready) && g.ready != ready {
+            g.ready = ready;
+            g.bump(REV_CATALOG);
+        }
+    }
+    fn bind_device(self: &Rc<Self>, id: u32, device: pw::device::Device, props: Properties) {
+        {
+            let mut g = self.graph.borrow_mut();
+            g.devices.insert(
+                id,
+                Device {
+                    id,
+                    properties: props,
+                    ..Device::default()
+                },
+            );
+            g.bump(REV_DEVICES);
+        }
+        let (c1, p2) = (self.clone(), self.proxies.clone());
+        let listener = device
+            .add_listener_local()
+            .info(move |info| {
+                c1.update_device(id, false, |dev, snap| Some(dev.info(snap, info)));
+            })
+            .param(move |_, param, index, _, pod| {
+                if let Some(proxies) = p2.upgrade() {
+                    if let Some(dev) = proxies.borrow_mut().devices.get_mut(&id) {
+                        dev.param(param.as_raw(), index, pod);
+                    }
+                }
+            })
+            .register();
+        if let Some(p) = self.proxies.upgrade() {
+            p.borrow_mut()
+                .devices
+                .insert(id, OwnedDevice::new(device, listener));
+        }
+    }
+    fn bind_link(self: &Rc<Self>, id: u32, link: pw::link::Link) {
+        let c = self.clone();
+        let listener = link
+            .add_listener_local()
+            .info(move |info| {
+                {
+                    let mut g = c.graph.borrow_mut();
+                    g.links.insert(
+                        id,
+                        Link {
+                            id,
+                            output_node: info.output_node_id(),
+                            input_node: info.input_node_id(),
+                            state: format!("{:?}", info.state()),
+                        },
+                    );
+                    g.bump(REV_LINKS);
+                }
+                c.publish();
+            })
+            .register();
+        if let Some(p) = self.proxies.upgrade() {
+            p.borrow_mut().links.insert(id, (link, listener));
+        }
+    }
+    fn remove_global(&self, id: u32) {
+        let Some(p_rc) = self.proxies.upgrade() else {
+            return;
+        };
+        let mut proxies = p_rc.borrow_mut();
+        let mut removed = proxies.nodes.remove(&id).is_some()
+            | proxies.devices.remove(&id).is_some()
+            | proxies.links.remove(&id).is_some();
+        {
+            let mut g = self.graph.borrow_mut();
+            for (present, rev) in [
+                (g.nodes.remove(&id).is_some(), REV_CATALOG),
+                (g.devices.remove(&id).is_some(), REV_DEVICES),
+                (g.links.remove(&id).is_some(), REV_LINKS),
+            ] {
+                if present {
+                    removed = true;
+                    g.bump(rev);
+                }
+            }
+            if let Some((_, _, name)) = proxies.metadata.remove(&id) {
+                removed = true;
+                if g.metadata_ids.get(&name) == Some(&id) {
+                    g.metadata.remove(&name);
+                    g.metadata_ids.remove(&name);
+                    g.bump(REV_METADATA);
+                }
+            }
+        }
+        if removed {
+            self.publish();
+        }
+    }
 }
 
 fn session(
@@ -403,36 +843,37 @@ fn session(
         "media.category" => "Manager"
     }))?;
     let registry = core.get_registry_rc()?;
-    let graph = Rc::new(RefCell::new(Graph {
-        generation: std::fs::read_to_string("/proc/sys/kernel/random/uuid")?
-            .trim()
-            .into(),
-        connected: true,
-        ..Graph::default()
-    }));
     let proxies = Rc::new(RefCell::new(Proxies::default()));
+    let ctx = Rc::new(SessionCtx {
+        graph: Rc::new(RefCell::new(Graph {
+            generation: std::fs::read_to_string("/proc/sys/kernel/random/uuid")?
+                .trim()
+                .into(),
+            connected: true,
+            revs: [1; 4],
+            ..Graph::default()
+        })),
+        proxies: Rc::downgrade(&proxies),
+        tx,
+        core: core.downgrade(),
+        main_loop: main_loop.downgrade(),
+        device_syncs: Rc::new(RefCell::new(BTreeMap::new())),
+    });
     let pending = Rc::new(RefCell::new(BTreeMap::<i32, Completion>::new()));
-    let device_syncs = Rc::new(RefCell::new(BTreeMap::<i32, u32>::new()));
     let initial = Rc::new(Cell::new(core.sync(0)?.raw()));
     let sync_round = Rc::new(Cell::new(0));
     let _core_listener = {
-        let info_graph = graph.clone();
-        let graph = graph.clone();
-        let tx = tx.clone();
-        let pending = pending.clone();
-        let initial = initial.clone();
-        let proxies = Rc::downgrade(&proxies);
-        let device_syncs = device_syncs.clone();
-        let core = core.downgrade();
-        let loop_done = main_loop.downgrade();
-        let loop_ = main_loop.downgrade();
-        core.upgrade()
-            .unwrap()
-            .add_listener_local()
+        let (ig, cd, ce, pend) = (
+            ctx.graph.clone(),
+            ctx.clone(),
+            main_loop.downgrade(),
+            pending.clone(),
+        );
+        core.add_listener_local()
             .info(move |info| {
-                let mut graph = info_graph.borrow_mut();
-                graph.version = info.version().to_owned();
-                graph.server_cookie = Some(info.cookie());
+                let mut g = ig.borrow_mut();
+                g.version = info.version().to_owned();
+                g.server_cookie = Some(info.cookie());
             })
             .done(move |id, seq| {
                 if id != pw::core::PW_ID_CORE {
@@ -441,65 +882,29 @@ fn session(
                 if seq.raw() == initial.get() {
                     if sync_round.get() == 0 {
                         sync_round.set(1);
-                        if let Some(core) = core.upgrade() {
+                        if let Some(core) = cd.core.upgrade() {
                             match core.sync(0) {
-                                Ok(seq) => initial.set(seq.raw()),
-                                Err(_) => {
-                                    if let Some(loop_) = loop_done.upgrade() {
-                                        loop_.quit();
-                                    }
-                                    return;
-                                }
+                                Ok(s) => initial.set(s.raw()),
+                                Err(_) => return quit(&cd.main_loop),
                             }
                         }
                     } else {
                         sync_round.set(2);
-                        let ready = graph
-                            .borrow()
-                            .devices
-                            .values()
-                            .all(|d| d.param_request.is_none());
-                        graph.borrow_mut().ready = ready;
-                        publish(&graph, &tx);
+                        cd.check_ready(true);
+                        cd.publish();
                     }
                 }
-                let refreshed = device_syncs.borrow_mut().remove(&seq.raw());
-                if let (Some(id), Some(proxies)) = (refreshed, proxies.upgrade()) {
-                    if let Some(device) = proxies.borrow_mut().devices.get_mut(&id) {
-                        if let Some(snapshot) = graph.borrow_mut().devices.get_mut(&id) {
-                            if snapshot.param_request != Some(seq.raw()) {
-                                return;
-                            }
-                            device.commit(snapshot);
-                        }
-                    }
-                    if let Some(core) = core.upgrade() {
-                        if !refresh(id, &proxies, &graph, &core, &device_syncs) {
-                            if let Some(loop_) = loop_done.upgrade() {
-                                loop_.quit();
-                            }
-                            return;
-                        }
-                    }
-                    if sync_round.get() == 2
-                        && graph
-                            .borrow()
-                            .devices
-                            .values()
-                            .all(|d| d.param_request.is_none())
-                    {
-                        graph.borrow_mut().ready = true;
-                    }
-                    publish(&graph, &tx);
+                let device = cd.device_syncs.borrow_mut().remove(&seq.raw());
+                if let Some(id) = device {
+                    cd.update_device(id, sync_round.get() == 2, |dev, snap| {
+                        (snap.param_request == Some(seq.raw())).then(|| dev.commit(snap))
+                    });
                 }
-                if let Some(completion) = pending.borrow_mut().remove(&seq.raw()) {
-                    // Callers also wait for the observed properties after this barrier.
-                    let _ = completion.reply.send(Ok(()));
+                if let Some(done) = pend.borrow_mut().remove(&seq.raw()) {
+                    let _ = done.reply.send(Ok(()));
                 }
             })
             .error(move |id, _, res, _| {
-                // Removed nodes can reject in-flight subscriptions with ENOENT
-                // on the core. Fatal core transport/protocol errors end this session.
                 if id == pw::core::PW_ID_CORE
                     && matches!(
                         -res,
@@ -512,438 +917,68 @@ fn session(
                             | libc::EPROTO
                     )
                 {
-                    if let Some(loop_) = loop_.upgrade() {
-                        loop_.quit();
-                    }
+                    quit(&ce);
                 }
             })
             .register()
     };
     let _registry_listener = {
-        let registry = registry.downgrade();
-        let graph_added = graph.clone();
-        let proxies_added = proxies.clone();
-        let tx_added = tx.clone();
-        let graph_removed = graph.clone();
-        let proxies_removed = proxies.clone();
-        let tx_removed = tx.clone();
-        let core = core.downgrade();
-        let loop_global = main_loop.downgrade();
-        let device_syncs = device_syncs.clone();
+        let (reg, ca, cr) = (registry.downgrade(), ctx.clone(), ctx.clone());
         registry
-            .upgrade()
-            .unwrap()
             .add_listener_local()
             .global(move |global| {
-                let Some(registry) = registry.upgrade() else {
-                    return;
-                };
-                let id = global.id;
-                if graph_added.borrow().nodes.len()
-                    + graph_added.borrow().devices.len()
-                    + graph_added.borrow().links.len()
-                    + graph_added.borrow().metadata.len()
-                    >= 8192
-                {
-                    return;
-                }
-                let props = copy_props(global.props);
-                match global.type_ {
-                    pw::types::ObjectType::Node => {
-                        let Ok(node) = registry.bind::<pw::node::Node, _>(global) else {
-                            return;
-                        };
-                        let mut snapshot = Node {
-                            id,
-                            ..Node::default()
-                        };
-                        update_node(&mut snapshot, props);
-                        graph_added.borrow_mut().nodes.insert(id, snapshot);
-                        let g = graph_added.clone();
-                        let t = tx_added.clone();
-                        let gp = graph_added.clone();
-                        let tp = tx_added.clone();
-                        let listener = node
-                            .add_listener_local()
-                            .info(move |info| {
-                                if let Some(node) = g.borrow_mut().nodes.get_mut(&id) {
-                                    let change_mask = pw::node::NodeChangeMask::from_bits_truncate(
-                                        info.as_raw().change_mask,
-                                    );
-                                    if change_mask.contains(pw::node::NodeChangeMask::PROPS) {
-                                        if info.props().is_some() {
-                                            update_node(node, copy_props(info.props()));
-                                        }
-                                    } else if node.properties.is_empty() {
-                                        update_node(node, copy_props(info.props()));
-                                    }
-                                    node.state = format!("{:?}", info.state());
-                                }
-                                publish(&g, &t);
-                            })
-                            .param(move |_, param, _, _, pod| {
-                                if param == spa::param::ParamType::Props {
-                                    if let Some(pod) = pod {
-                                        if let Some(node) = gp.borrow_mut().nodes.get_mut(&id) {
-                                            read_audio(&mut node.audio, pod);
-                                        }
-                                        publish(&gp, &tp);
-                                    }
-                                }
-                            })
-                            .register();
-                        node.subscribe_params(&[spa::param::ParamType::Props]);
-                        proxies_added.borrow_mut().nodes.insert(
-                            id,
-                            OwnedNode {
-                                _listener: listener,
-                                node,
-                            },
-                        );
-                    }
-                    pw::types::ObjectType::Metadata => {
-                        let name = props.get("metadata.name").cloned().unwrap_or_default();
-                        if name.is_empty() || name.len() > 128 {
-                            return;
-                        }
-                        let Ok(metadata) = registry.bind::<pw::metadata::Metadata, _>(global)
-                        else {
-                            return;
-                        };
-                        let g = graph_added.clone();
-                        let t = tx_added.clone();
-                        let n = name.clone();
-                        graph_added
-                            .borrow_mut()
-                            .metadata_ids
-                            .insert(name.clone(), id);
-                        graph_added
-                            .borrow_mut()
-                            .metadata
-                            .insert(name.clone(), BTreeMap::new());
-                        let listener = metadata
-                            .add_listener_local()
-                            .property(move |subject, key, type_, value| {
-                                {
-                                    let mut graph = g.borrow_mut();
-                                    if graph.metadata_ids.get(&n) != Some(&id) {
-                                        return 0;
-                                    }
-                                    let store = graph.metadata.entry(n.clone()).or_default();
-                                    match (key, value) {
-                                        (Some(key), Some(value))
-                                            if key.len() <= 256
-                                                && value.len() <= 16384
-                                                && store.len() < 8192 =>
-                                        {
-                                            store.insert(
-                                                format!("{subject}:{key}"),
-                                                MetadataValue {
-                                                    subject,
-                                                    key: key.into(),
-                                                    value: value.into(),
-                                                    type_: type_.unwrap_or("").into(),
-                                                },
-                                            );
-                                        }
-                                        (Some(key), None) => {
-                                            store.remove(&format!("{subject}:{key}"));
-                                        }
-                                        (None, _) => {
-                                            store.retain(|_, value| value.subject != subject)
-                                        }
-                                        _ => (),
-                                    }
-                                }
-                                publish(&g, &t);
-                                0
-                            })
-                            .register();
-                        proxies_added.borrow_mut().metadata.insert(
-                            id,
-                            OwnedMetadata {
-                                _listener: listener,
-                                metadata,
-                                name,
-                            },
-                        );
-                    }
-                    pw::types::ObjectType::Device => {
-                        let Ok(device) = registry.bind::<pw::device::Device, _>(global) else {
-                            return;
-                        };
-                        graph_added.borrow_mut().devices.insert(
-                            id,
-                            Device {
-                                id,
-                                revision: 0,
-                                properties: props,
-                                ..Device::default()
-                            },
-                        );
-                        let g = graph_added.clone();
-                        let t = tx_added.clone();
-                        let p = Rc::downgrade(&proxies_added);
-                        let Some(c) = core.upgrade().map(|c| c.downgrade()) else {
-                            return;
-                        };
-                        let Some(loop_dev) = loop_global.upgrade().map(|l| l.downgrade()) else {
-                            return;
-                        };
-                        let completions = device_syncs.clone();
-                        let listener = device
-                            .add_listener_local()
-                            .info(move |info| {
-                                let Some(proxies) = p.upgrade() else {
-                                    return;
-                                };
-                                if let (Some(device), Some(snapshot)) = (
-                                    proxies.borrow_mut().devices.get_mut(&id),
-                                    g.borrow_mut().devices.get_mut(&id),
-                                ) {
-                                    device.info(snapshot, info);
-                                }
-                                if let Some(core) = c.upgrade() {
-                                    if !refresh(id, &proxies, &g, &core, &completions) {
-                                        if let Some(loop_) = loop_dev.upgrade() {
-                                            loop_.quit();
-                                        }
-                                        return;
-                                    }
-                                }
-                                publish(&g, &t);
-                            })
-                            .param({
-                                let p = Rc::downgrade(&proxies_added);
-                                move |_, param, index, _, pod| {
-                                    let Some(proxies) = p.upgrade() else {
-                                        return;
-                                    };
-                                    if let Some(device) = proxies.borrow_mut().devices.get_mut(&id)
-                                    {
-                                        device.param(param.as_raw(), index, pod);
-                                    }
-                                }
-                            })
-                            .register();
-                        proxies_added
-                            .borrow_mut()
-                            .devices
-                            .insert(id, OwnedDevice::new(device, listener));
-                    }
-                    pw::types::ObjectType::Link => {
-                        let Ok(link) = registry.bind::<pw::link::Link, _>(global) else {
-                            return;
-                        };
-                        let g = graph_added.clone();
-                        let t = tx_added.clone();
-                        let listener = link
-                            .add_listener_local()
-                            .info(move |info| {
-                                g.borrow_mut().links.insert(
-                                    id,
-                                    Link {
-                                        id,
-                                        output_node: info.output_node_id(),
-                                        input_node: info.input_node_id(),
-                                        state: format!("{:?}", info.state()),
-                                    },
-                                );
-                                publish(&g, &t);
-                            })
-                            .register();
-                        proxies_added.borrow_mut().links.insert(
-                            id,
-                            OwnedLink {
-                                _listener: listener,
-                                _link: link,
-                            },
-                        );
-                    }
-                    _ => return,
-                }
-                publish(&graph_added, &tx_added);
-            })
-            .global_remove(move |id| {
-                let mut proxies = proxies_removed.borrow_mut();
-                let mut removed = proxies.nodes.remove(&id).is_some()
-                    | proxies.devices.remove(&id).is_some()
-                    | proxies.links.remove(&id).is_some();
-                {
-                    let mut graph = graph_removed.borrow_mut();
-                    removed |= graph.nodes.remove(&id).is_some()
-                        | graph.devices.remove(&id).is_some()
-                        | graph.links.remove(&id).is_some();
-                    if let Some(metadata) = proxies.metadata.remove(&id) {
-                        removed = true;
-                        if graph.metadata_ids.get(&metadata.name) == Some(&id) {
-                            graph.metadata.remove(&metadata.name);
-                            graph.metadata_ids.remove(&metadata.name);
-                        }
-                    }
-                }
-                if removed {
-                    publish(&graph_removed, &tx_removed);
+                if let Some(registry) = reg.upgrade() {
+                    ca.bind_global(&registry, global);
                 }
             })
+            .global_remove(move |id| cr.remove_global(id))
             .register()
     };
     let (command_tx, command_rx) = pw::channel::channel();
     let _commands = {
-        let proxies = proxies.clone();
-        let graph = graph.clone();
-        let core = core.downgrade();
-        let loop_weak = main_loop.downgrade();
-        let pending = pending.clone();
-        command_rx.attach(main_loop.loop_(), move |message| match message {
-            Message::Stop => {
-                if let Some(loop_) = loop_weak.upgrade() {
-                    loop_.quit();
+        let (c, proxies, pending) = (ctx.clone(), proxies.clone(), pending.clone());
+        command_rx.attach(main_loop.loop_(), move |message| {
+            let Message::Run(apply, completion) = message else {
+                return quit(&c.main_loop);
+            };
+            let result = apply(&c.graph.borrow(), &proxies.borrow());
+            let synced = result.and_then(|()| {
+                let core = c.core.upgrade().or_unknown("Audio server disconnected")?;
+                core.sync(0).map_err(|_| {
+                    quit(&c.main_loop);
+                    crate::protocol::Failure::unknown("Audio server disconnected")
+                })
+            });
+            match synced {
+                Ok(seq) => {
+                    pending.borrow_mut().insert(seq.raw(), completion);
                 }
-            }
-            Message::Metadata(command) => {
-                let result = (|| {
-                    command.batch.apply(&graph.borrow(), &proxies.borrow())?;
-                    let core = core
-                        .upgrade()
-                        .ok_or_else(|| Failure::unknown("Audio server disconnected"))?;
-                    core.sync(0).map_err(|_| {
-                        if let Some(loop_) = loop_weak.upgrade() {
-                            loop_.quit();
-                        }
-                        Failure::unknown("Audio server disconnected")
-                    })
-                })();
-                match result {
-                    Ok(seq) => {
-                        pending.borrow_mut().insert(seq.raw(), command.completion);
-                    }
-                    Err(error) => {
-                        let _ = command.completion.reply.send(Err(error));
-                    }
-                }
-            }
-            Message::Port(command) => {
-                let result = (|| {
-                    command.change.apply(&graph.borrow(), &proxies.borrow())?;
-                    let core = core
-                        .upgrade()
-                        .ok_or_else(|| Failure::unknown("Audio server disconnected"))?;
-                    core.sync(0).map_err(|_| {
-                        if let Some(loop_) = loop_weak.upgrade() {
-                            loop_.quit();
-                        }
-                        Failure::unknown("Audio server disconnected")
-                    })
-                })();
-                match result {
-                    Ok(seq) => {
-                        pending.borrow_mut().insert(seq.raw(), command.completion);
-                    }
-                    Err(error) => {
-                        let _ = command.completion.reply.send(Err(error));
-                    }
-                }
-            }
-            Message::Profile(command) => {
-                let result = (|| {
-                    let _ = command.change.apply(&graph.borrow(), &proxies.borrow())?;
-                    let core = core
-                        .upgrade()
-                        .ok_or_else(|| Failure::unknown("Audio server disconnected"))?;
-                    core.sync(0).map_err(|_| {
-                        if let Some(loop_) = loop_weak.upgrade() {
-                            loop_.quit();
-                        }
-                        Failure::unknown("Audio server disconnected")
-                    })
-                })();
-                match result {
-                    Ok(seq) => {
-                        pending.borrow_mut().insert(seq.raw(), command.completion);
-                    }
-                    Err(error) => {
-                        let _ = command.completion.reply.send(Err(error));
-                    }
-                }
-            }
-            Message::Patch(command) => {
-                let result = (|| {
-                    {
-                        validate_identity(&graph.borrow(), &command.identity)?;
-                        validate_patch(&command.patch)?;
-                        let graph = graph.borrow();
-                        let node = validate_identity(&graph, &command.identity)?;
-                        if let Some(guard) = &command.guard {
-                            guard.inspect(&graph)?;
-                        }
-                        if node
-                            .properties
-                            .get("device.id")
-                            .and_then(|id| id.parse::<u32>().ok())
-                            .and_then(|id| graph.devices.get(&id))
-                            .is_some_and(|device| device.param_request.is_some())
-                        {
-                            return Err(Failure::new("busy", "Audio route is updating"));
-                        }
-                        let route = route_for(&graph, node);
-                        let data = patch_pod(&command.patch, route.map(|(_, route)| route))?;
-                        let pod = spa::pod::Pod::from_bytes(&data).ok_or_else(|| {
-                            Failure::new("encoding_error", "Invalid audio properties")
-                        })?;
-                        let proxies = proxies.borrow();
-                        if let Some((device_id, _)) = route {
-                            let device = proxies.devices.get(&device_id).ok_or_else(|| {
-                                Failure::new("stale_node", "Audio device disappeared")
-                            })?;
-                            device
-                                .device
-                                .set_param(spa::param::ParamType::Route, 0, pod);
-                        } else {
-                            let node =
-                                proxies.nodes.get(&command.identity.id).ok_or_else(|| {
-                                    Failure::new("stale_node", "Audio node disappeared")
-                                })?;
-                            node.node.set_param(spa::param::ParamType::Props, 0, pod);
-                        }
-                    }
-                    let core = core
-                        .upgrade()
-                        .ok_or_else(|| Failure::unknown("Audio server disconnected"))?;
-                    core.sync(0).map_err(|_| {
-                        if let Some(loop_) = loop_weak.upgrade() {
-                            loop_.quit();
-                        }
-                        Failure::unknown("Audio server disconnected")
-                    })
-                })();
-                match result {
-                    Ok(seq) => {
-                        pending.borrow_mut().insert(seq.raw(), command.completion);
-                    }
-                    Err(error) => {
-                        let _ = command.completion.reply.send(Err(error));
-                    }
+                Err(error) => {
+                    let _ = completion.reply.send(Err(error));
                 }
             }
         })
     };
-    let _default_output_probe =
-        default_output::watch(main_loop.loop_(), &registry, graph.clone(), tx.clone());
-    *sender.lock().unwrap_or_else(|e| e.into_inner()) = Some(command_tx);
-    publish(&graph, &tx);
+    let _default_output_probe = default_output::watch(
+        main_loop.loop_(),
+        &registry,
+        ctx.graph.clone(),
+        ctx.tx.clone(),
+    );
+    *lock(&sender) = Some(command_tx);
+    ctx.publish();
     if !stopping.load(Ordering::Relaxed) {
         main_loop.run();
     }
-    *sender.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *lock(&sender) = None;
     Ok(())
 }
 
 pub(crate) fn verify_patch(graph: &Graph, identity: &Identity, patch: &AudioPatch) -> Result<()> {
     let node = validate_identity(graph, identity)
-        .map_err(|_| Failure::unknown("Audio node changed during the operation"))?;
+        .map_unknown("Audio node changed during the operation")?;
     if patch.muted.is_some() && node.audio.muted != patch.muted {
-        return Err(Failure::unknown("Audio mute change was not confirmed"));
+        return unknown("Audio mute change was not confirmed");
     }
     if let Some(volumes) = &patch.volumes {
         if volumes.len() != node.audio.volumes.len()
@@ -952,7 +987,7 @@ pub(crate) fn verify_patch(graph: &Graph, identity: &Identity, patch: &AudioPatc
                 .zip(&node.audio.volumes)
                 .any(|(a, b)| (a - b).abs() > 0.015)
         {
-            return Err(Failure::unknown("Audio volume change was not confirmed"));
+            return unknown("Audio volume change was not confirmed");
         }
     }
     Ok(())

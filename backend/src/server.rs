@@ -2,7 +2,7 @@ use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener as StdListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,12 +15,14 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufRea
 use tokio::net::UnixListener;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::{Instant, timeout};
 
+use crate::files::{self, io_fail};
 use crate::protocol::{
     self, Failure, MAX_FRAME_BYTES, MAX_SNAPSHOT_BYTES, Request, Response, SNAPSHOT_CHUNK_BYTES,
 };
 use crate::service::Service;
+use std::io::ErrorKind;
 
 pub const MAX_CLIENTS: usize = 16;
 const MAX_CLIENT_OPERATIONS: usize = 8;
@@ -46,9 +48,8 @@ impl BoundSocket {
 }
 impl Drop for BoundSocket {
     fn drop(&mut self) {
-        if let Ok(metadata) = fs::symlink_metadata(&self.path) {
-            if metadata.file_type().is_socket() && (metadata.dev(), metadata.ino()) == self.identity
-            {
+        if let Ok(m) = fs::symlink_metadata(&self.path) {
+            if m.file_type().is_socket() && (m.dev(), m.ino()) == self.identity {
                 let _ = fs::remove_file(&self.path);
             }
         }
@@ -61,12 +62,12 @@ fn probe_socket_in_use(path: &Path) -> io::Result<bool> {
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
     if bytes.is_empty() || bytes.len() >= addr.sun_path.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
+        return io_fail(
+            ErrorKind::InvalidInput,
             "Socket path exceeds Unix address limit",
-        ));
+        );
     }
-    for (dst, &src) in addr.sun_path.iter_mut().zip(bytes.iter()) {
+    for (dst, &src) in addr.sun_path.iter_mut().zip(bytes) {
         *dst = src as libc::c_char;
     }
     // SAFETY: creates a fresh non-blocking AF_UNIX socket owned by OwnedFd.
@@ -83,7 +84,7 @@ fn probe_socket_in_use(path: &Path) -> io::Result<bool> {
     };
     let len =
         (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
-    // SAFETY: fd is valid, addr is initialized up to len bytes.
+    // SAFETY: fd is valid and addr is initialized up to len bytes.
     let rc = unsafe {
         libc::connect(
             fd.as_raw_fd(),
@@ -91,15 +92,11 @@ fn probe_socket_in_use(path: &Path) -> io::Result<bool> {
             len,
         )
     };
-    if rc == 0 {
-        return Ok(true);
-    }
-    let error = io::Error::last_os_error();
-    match error.raw_os_error() {
-        Some(libc::ECONNREFUSED) | Some(libc::ENOENT) => Ok(false),
-        Some(libc::EINPROGRESS) | Some(libc::EAGAIN) => Ok(true),
-        _ => Ok(true),
-    }
+    Ok(rc == 0
+        || !matches!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECONNREFUSED | libc::ENOENT)
+        ))
 }
 
 pub fn bind_socket(path: &Path) -> io::Result<BoundSocket> {
@@ -113,73 +110,57 @@ pub fn bind_socket(path: &Path) -> io::Result<BoundSocket> {
             .mode(0o700)
             .create(parent)?;
     }
-    let metadata = fs::symlink_metadata(parent)?;
-    // SAFETY: geteuid has no arguments or memory ownership requirements.
-    let uid = unsafe { libc::geteuid() };
-    if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
+    let uid = files::euid();
+    if !files::private_directory(parent, 0o077)? {
+        return io_fail(
+            ErrorKind::PermissionDenied,
             "Socket parent must be private and owned by this user",
-        ));
+        );
     }
-    let lock_path = crate::files::suffixed(path, ".lock");
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(&lock_path)?;
+    let lock = files::open_private_file(&files::suffixed(path, ".lock"))?;
     let lock_meta = lock.metadata()?;
     if !lock_meta.is_file() || lock_meta.uid() != uid || lock_meta.nlink() != 1 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Unsafe socket lock",
-        ));
+        return io_fail(ErrorKind::PermissionDenied, "Unsafe socket lock");
     }
     lock.set_permissions(fs::Permissions::from_mode(0o600))?;
-    // SAFETY: the descriptor is owned by lock and remains open for the call.
+    // SAFETY: descriptor is owned by lock for the duration of the call.
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::AddrInUse,
+        return io_fail(
+            ErrorKind::AddrInUse,
             "Another audio service owns the socket",
-        ));
+        );
     }
-    if let Ok(metadata) = fs::symlink_metadata(path) {
-        if !metadata.file_type().is_socket() || metadata.uid() != uid {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
+    if let Ok(m) = fs::symlink_metadata(path) {
+        if !m.file_type().is_socket() || m.uid() != uid {
+            return io_fail(
+                ErrorKind::AlreadyExists,
                 "Refusing to replace a non-owned socket",
-            ));
+            );
         }
-        if !probe_socket_in_use(path)? {
-            fs::remove_file(path)?;
-        } else {
-            return Err(io::Error::new(
-                io::ErrorKind::AddrInUse,
-                "Socket is already in use",
-            ));
+        if probe_socket_in_use(path)? {
+            return io_fail(ErrorKind::AddrInUse, "Socket is already in use");
         }
+        fs::remove_file(path)?;
     }
     let listener = StdListener::bind(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    let metadata = fs::symlink_metadata(path)?;
+    let m = fs::symlink_metadata(path)?;
     Ok(BoundSocket {
         listener: Some(listener),
         path: path.into(),
-        identity: (metadata.dev(), metadata.ino()),
+        identity: (m.dev(), m.ino()),
         _lock: lock,
     })
 }
 
 /// Validate systemd's activation contract before taking ownership of FD 3.
-/// CLOEXEC prevents child processes from retaining the listening socket.
 pub fn systemd_listener() -> io::Result<Option<StdListener>> {
     static ADOPTED: AtomicBool = AtomicBool::new(false);
-    let pid = std::env::var("LISTEN_PID")
+    if std::env::var("LISTEN_PID")
         .ok()
-        .and_then(|p| p.parse::<u32>().ok());
-    if pid != Some(std::process::id()) {
+        .and_then(|p| p.parse::<u32>().ok())
+        != Some(std::process::id())
+    {
         return Ok(None);
     }
     match std::env::var("LISTEN_FDS").ok().as_deref() {
@@ -190,31 +171,30 @@ pub fn systemd_listener() -> io::Result<Option<StdListener>> {
     if ADOPTED.swap(true, Ordering::AcqRel) {
         return Ok(None);
     }
-    // SAFETY: fcntl/getsockopt validate FD 3 without adopting it; the local output
-    // buffers have the sizes passed to libc. Ownership transfers at most once.
+    // SAFETY: fcntl/getsockopt validate FD 3 before one-time adoption with FD_CLOEXEC.
     unsafe {
         let flags = libc::fcntl(3, libc::F_GETFD);
         if flags < 0 {
             return Err(io::Error::last_os_error());
         }
-        for (option, expected) in [
+        for (opt, expected) in [
             (libc::SO_TYPE, libc::SOCK_STREAM),
             (libc::SO_ACCEPTCONN, 1),
             (libc::SO_DOMAIN, libc::AF_UNIX),
         ] {
-            let mut value: libc::c_int = 0;
-            let mut length = std::mem::size_of_val(&value) as libc::socklen_t;
+            let mut val: libc::c_int = 0;
+            let mut len = std::mem::size_of_val(&val) as libc::socklen_t;
             if libc::getsockopt(
                 3,
                 libc::SOL_SOCKET,
-                option,
-                (&mut value as *mut libc::c_int).cast(),
-                &mut length,
+                opt,
+                (&mut val as *mut libc::c_int).cast(),
+                &mut len,
             ) != 0
             {
                 return Err(io::Error::last_os_error());
             }
-            if value != expected {
+            if val != expected {
                 return Err(io::Error::other(
                     "Inherited descriptor is not a listening Unix stream socket",
                 ));
@@ -227,50 +207,27 @@ pub fn systemd_listener() -> io::Result<Option<StdListener>> {
     }
 }
 
-/// Healthy idle subscribers have no read deadline. Once a frame starts, its
-/// deadline is fixed, so a trickle of bytes cannot keep it alive indefinitely.
+/// Healthy idle subscribers have no read deadline. Once a frame starts, its deadline is fixed.
 pub async fn read_frame<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
-    let mut frame = Vec::new();
-    let mut deadline = None;
-    loop {
-        let chunk = if let Some(deadline) = deadline {
-            timeout_at(deadline, reader.fill_buf())
-                .await
-                .map_err(|_| {
-                    io::Error::new(io::ErrorKind::TimedOut, "Incomplete request frame")
-                })??
-        } else {
-            reader.fill_buf().await?
-        };
-        if chunk.is_empty() {
-            return if frame.is_empty() {
-                Ok(None)
-            } else {
-                Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "Unterminated request",
-                ))
-            };
-        }
-        let end = chunk.iter().position(|byte| *byte == b'\n');
-        let count = end.map_or(chunk.len(), |i| i + 1);
-        if frame.len() + count > MAX_FRAME_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Request exceeds the frame limit",
-            ));
-        }
-        frame.extend_from_slice(&chunk[..count]);
-        reader.consume(count);
-        if end.is_some() {
-            frame.pop();
-            if frame.last() == Some(&b'\r') {
-                frame.pop();
-            }
-            return Ok(Some(frame));
-        }
-        deadline.get_or_insert_with(|| Instant::now() + FRAME_TIMEOUT);
+    // The first byte starts a single deadline for the entire bounded read.
+    if reader.fill_buf().await?.is_empty() {
+        return Ok(None);
     }
+    let mut frame = Vec::new();
+    let mut bounded = tokio::io::AsyncReadExt::take(reader, MAX_FRAME_BYTES as u64 + 1);
+    timeout(FRAME_TIMEOUT, bounded.read_until(b'\n', &mut frame))
+        .await
+        .map_err(|_| io::Error::new(ErrorKind::TimedOut, "Incomplete request frame"))??;
+    if frame.len() > MAX_FRAME_BYTES {
+        return io_fail(ErrorKind::InvalidData, "Request exceeds the frame limit");
+    }
+    if frame.pop() != Some(b'\n') {
+        return io_fail(ErrorKind::UnexpectedEof, "Unterminated request");
+    }
+    if frame.last() == Some(&b'\r') {
+        frame.pop();
+    }
+    Ok(Some(frame))
 }
 
 pub async fn write_frame<W: AsyncWrite + Unpin>(
@@ -279,10 +236,7 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
 ) -> io::Result<()> {
     let mut encoded = protocol::encode(message).map_err(io::Error::other)?;
     if encoded.len() + 1 > MAX_FRAME_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Response exceeds the frame limit",
-        ));
+        return io_fail(ErrorKind::InvalidData, "Response exceeds the frame limit");
     }
     encoded.push('\n');
     timeout(WRITE_TIMEOUT, async {
@@ -313,7 +267,6 @@ async fn write_snapshot<W: AsyncWrite + Unpin>(
         )
         .await?;
         for (index, chunk) in encoded.as_bytes().chunks(SNAPSHOT_CHUNK_BYTES).enumerate() {
-            // encode() guarantees ASCII, so chunk boundaries cannot split UTF-8.
             let text = std::str::from_utf8(chunk).expect("ASCII snapshot");
             write_frame(
                 writer,
@@ -325,8 +278,8 @@ async fn write_snapshot<W: AsyncWrite + Unpin>(
     };
     tokio::select! {
         _ = shutdown.changed() => Ok(()),
-        result = timeout(SNAPSHOT_WRITE_TIMEOUT, send) => {
-            result.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Client snapshot write timed out"))?
+        r = timeout(SNAPSHOT_WRITE_TIMEOUT, send) => {
+            r.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Client snapshot write timed out"))?
         }
     }
 }
@@ -338,11 +291,11 @@ async fn write_latest_snapshot<W: AsyncWrite + Unpin>(
     shutdown: &mut watch::Receiver<bool>,
 ) -> io::Result<()> {
     let snapshot = {
-        let current = state.borrow_and_update();
-        if current["revision"].as_str() == last_revision.as_deref() {
+        let cur = state.borrow_and_update();
+        if cur["revision"].as_str() == last_revision.as_deref() {
             return Ok(());
         }
-        current.clone()
+        cur.clone()
     };
     write_snapshot(writer, &snapshot, shutdown).await?;
     if !*shutdown.borrow() {
@@ -351,21 +304,23 @@ async fn write_latest_snapshot<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-struct ConnectionCleanup {
-    service: Option<Arc<Service>>,
-    id: u64,
-}
+struct ConnectionCleanup(Option<(Arc<Service>, u64)>);
 impl Drop for ConnectionCleanup {
     fn drop(&mut self) {
-        if let Some(service) = self.service.take() {
-            let id = self.id;
+        if let Some((service, id)) = self.0.take() {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    service.connection_closed(id).await;
-                });
+                handle.spawn(async move { service.connection_closed(id).await });
             }
         }
     }
+}
+
+async fn send_reply<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    id: Option<&str>,
+    res: protocol::Result<Value>,
+) -> io::Result<()> {
+    write_frame(writer, &Response::new(id, res)).await
 }
 
 pub async fn serve<R, W>(
@@ -379,129 +334,90 @@ where
     W: AsyncWrite + Unpin,
 {
     let conn_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed) + 1;
-    let mut cleanup = ConnectionCleanup {
-        service: Some(service.clone()),
-        id: conn_id,
-    };
+    let mut cleanup = ConnectionCleanup(Some((service.clone(), conn_id)));
     let mut state = service.subscribe();
-    let mut negotiated = false;
-    let mut subscribed = false;
-    let mut last_revision = None;
-    let mut lease = None;
-    let mut input_closed = false;
-    let mut operations = JoinSet::<(String, crate::protocol::Result<Value>)>::new();
+    let (mut negotiated, mut subscribed, mut input_closed) = (false, false, false);
+    let (mut last_revision, mut lease) = (None, None);
+    let mut operations = JoinSet::<(String, protocol::Result<Value>)>::new();
     let handshake_deadline = Instant::now() + FRAME_TIMEOUT;
     let mut idle_deadline = Instant::now() + IDLE_CLIENT_TIMEOUT;
     let outcome: io::Result<()> = async {
         loop {
-            if *shutdown.borrow() {
+            if *shutdown.borrow() || (input_closed && operations.is_empty()) {
                 return Ok(());
             }
-            if input_closed {
-                if operations.is_empty() {
-                    return Ok(());
-                }
-                tokio::select! {
-                    _ = shutdown.changed() => return Ok(()),
-                    Some(completed) = operations.join_next() => {
-                        let (id, result) = completed.map_err(io::Error::other)?;
-                        if subscribed {
+            let incoming = {
+                let read = read_frame(&mut reader);
+                tokio::pin!(read);
+                loop {
+                    tokio::select! {
+                        _ = shutdown.changed() => return Ok(()),
+                        _ = tokio::time::sleep_until(handshake_deadline), if !input_closed && !negotiated => {
+                            return io_fail(ErrorKind::TimedOut, "Handshake timed out");
+                        }
+                        _ = tokio::time::sleep_until(idle_deadline), if !input_closed && negotiated && !subscribed && operations.is_empty() => {
+                            return io_fail(ErrorKind::TimedOut, "Idle client timed out");
+                        }
+                        Some(done) = operations.join_next(), if !operations.is_empty() => {
+                            let (id, result) = done.map_err(io::Error::other)?;
+                            idle_deadline = Instant::now() + IDLE_CLIENT_TIMEOUT;
+                            if subscribed {
+                                write_latest_snapshot(&mut writer, &mut state, &mut last_revision, &mut shutdown).await?;
+                            }
+                            send_reply(&mut writer, Some(&id), result).await?;
+                            if input_closed && operations.is_empty() {
+                                return Ok(());
+                            }
+                        }
+                        changed = state.changed(), if !input_closed && subscribed => {
+                            if changed.is_err() { return Ok(()); }
                             write_latest_snapshot(&mut writer, &mut state, &mut last_revision, &mut shutdown).await?;
                         }
-                        write_frame(&mut writer, &Response::new(Some(&id), result)).await?;
+                        incoming = &mut read, if !input_closed => break incoming,
                     }
-                }
-                continue;
-            }
-            let read = read_frame(&mut reader);
-            tokio::pin!(read);
-            let incoming = loop {
-                tokio::select! {
-                    _ = shutdown.changed() => return Ok(()),
-                    _ = tokio::time::sleep_until(handshake_deadline), if !negotiated => {
-                        return Err(io::Error::new(io::ErrorKind::TimedOut, "Handshake timed out"));
-                    }
-                    _ = tokio::time::sleep_until(idle_deadline), if negotiated && !subscribed && operations.is_empty() => {
-                        return Err(io::Error::new(io::ErrorKind::TimedOut, "Idle client timed out"));
-                    }
-                    Some(completed) = operations.join_next(), if !operations.is_empty() => {
-                        let (id, result) = completed.map_err(io::Error::other)?;
-                        idle_deadline = Instant::now() + IDLE_CLIENT_TIMEOUT;
-                        if subscribed {
-                            write_latest_snapshot(&mut writer, &mut state, &mut last_revision, &mut shutdown).await?;
-                        }
-                        write_frame(&mut writer, &Response::new(Some(&id), result)).await?;
-                    }
-                    changed = state.changed(), if subscribed => {
-                        if changed.is_err() {
-                            return Ok(());
-                        }
-                        write_latest_snapshot(&mut writer, &mut state, &mut last_revision, &mut shutdown).await?;
-                    }
-                    incoming = &mut read => break incoming,
                 }
             };
             idle_deadline = Instant::now() + IDLE_CLIENT_TIMEOUT;
             let frame = match incoming {
-                Ok(Some(frame)) => frame,
+                Ok(Some(f)) => f,
                 Ok(None) => {
                     input_closed = true;
                     continue;
                 }
-                Err(error) => {
-                    let failure = Failure::new("invalid_frame", error.to_string());
-                    let _ = write_frame(&mut writer, &Response::new(None, Err(failure))).await;
-                    return Err(error);
+                Err(err) => {
+                    let _ = send_reply(
+                        &mut writer,
+                        None,
+                        Err(Failure::new("invalid_frame", err.to_string())),
+                    )
+                    .await;
+                    return Err(err);
                 }
             };
             let request = match Request::decode(&frame) {
-                Ok(request) => request,
-                Err(error) => {
-                    write_frame(&mut writer, &Response::new(None, Err(error))).await?;
+                Ok(r) => r,
+                Err(err) => {
+                    send_reply(&mut writer, None, Err(err)).await?;
                     return Ok(());
                 }
             };
             if !negotiated && request.method != "hello" {
-                write_frame(
-                    &mut writer,
-                    &Response::new(
-                        Some(&request.id),
-                        Err(Failure::new(
-                            "not_ready",
-                            "Negotiate before issuing commands",
-                        )),
-                    ),
-                )
-                .await?;
+                let err = Failure::new("not_ready", "Negotiate before issuing commands");
+                send_reply(&mut writer, Some(&request.id), Err(err)).await?;
                 continue;
             }
             let id = request.id.clone();
-            let method = request.method.clone();
-            let immediate = matches!(method.as_str(), "hello" | "health" | "state.subscribe");
-            if !immediate {
-                if operations.len() >= MAX_CLIENT_OPERATIONS {
-                    write_frame(
-                        &mut writer,
-                        &Response::new(
-                            Some(&id),
-                            Err(Failure::new("busy", "Connection request queue is full")),
-                        ),
-                    )
-                    .await?;
-                    continue;
-                }
-                match service.clone().dispatch_for(request, Some(conn_id)) {
-                    Err(error) => {
-                        write_frame(&mut writer, &Response::new(Some(&id), Err(error))).await?
-                    }
-                    Ok(operation) => {
+            let method = request.method.as_str();
+            if !matches!(method, "hello" | "health" | "state.subscribe") {
+                let dispatch = if operations.len() >= MAX_CLIENT_OPERATIONS {
+                    Err(Failure::new("busy", "Connection request queue is full"))
+                } else { service.clone().dispatch_for(request,Some(conn_id)) };
+                match dispatch {
+                    Err(err) => send_reply(&mut writer, Some(&id), Err(err)).await?,
+                    Ok(op) => {
                         operations.spawn(async move {
-                            (
-                                id,
-                                operation.await.unwrap_or_else(|_| {
-                                    Err(Failure::unknown("Audio operation stopped unexpectedly"))
-                                }),
-                            )
+                            let res = op.await.unwrap_or_else(|_| protocol::unknown("Audio operation stopped unexpectedly"));
+                            (id,res)
                         });
                     }
                 }
@@ -509,26 +425,22 @@ where
             }
             let result = service.handle_for(&request, Some(conn_id)).await;
             let success = result.is_ok();
-            // Publish completion state before invoking the UI callback. A callback
-            // may legitimately submit the next operation using that busy/store state.
             if subscribed {
-                write_latest_snapshot(&mut writer, &mut state, &mut last_revision, &mut shutdown).await?;
+                write_latest_snapshot(&mut writer, &mut state, &mut last_revision, &mut shutdown)
+                    .await?;
             }
-            write_frame(&mut writer, &Response::new(Some(&id), result)).await?;
-            if success && method == "hello" {
-                negotiated = true;
-            }
+            send_reply(&mut writer, Some(&id), result).await?;
+            negotiated |= success && method == "hello";
             if success && method == "state.subscribe" {
                 subscribed = true;
-                if lease.is_none() {
-                    lease = Some(service.lease());
-                }
-                write_latest_snapshot(&mut writer, &mut state, &mut last_revision, &mut shutdown).await?;
+                lease.get_or_insert_with(|| service.lease());
+                write_latest_snapshot(&mut writer, &mut state, &mut last_revision, &mut shutdown)
+                    .await?;
             }
         }
     }
     .await;
-    cleanup.service = None;
+    cleanup.0 = None;
     service.connection_closed(conn_id).await;
     outcome
 }
@@ -544,53 +456,45 @@ pub async fn serve_listener(
     let listener = UnixListener::from_std(listener)?;
     let permits = Arc::new(Semaphore::new(MAX_CLIENTS));
     let mut clients = JoinSet::new();
-    // SAFETY: geteuid has no preconditions.
-    let uid = unsafe { libc::geteuid() };
+    let uid = files::euid();
     loop {
         tokio::select! {
             _ = shutdown.changed() => break,
             _ = async {
-                if let Some(duration) = idle_timeout {
-                    tokio::time::sleep(duration).await;
-                } else {
-                    std::future::pending::<()>().await;
+                match idle_timeout {
+                    Some(d) => tokio::time::sleep(d).await,
+                    None => std::future::pending().await,
                 }
             }, if clients.is_empty() && idle_timeout.is_some() => break,
-            Some(result) = clients.join_next(), if !clients.is_empty() => {
-                if let Err(error) = result { eprintln!("client task failed: {error}"); }
+            Some(r) = clients.join_next(), if !clients.is_empty() => {
+                if let Err(e) = r { eprintln!("client task failed: {e}"); }
             }
             accepted = listener.accept() => {
                 let (stream, _) = match accepted {
-                    Ok(connection) => connection,
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(error) => {
-                        eprintln!("could not accept client: {error}");
+                    Ok(c) => c,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        eprintln!("could not accept client: {e}");
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         continue;
                     }
                 };
-                if !stream.peer_cred().is_ok_and(|cred| cred.uid() == uid) {
-                    drop(stream);
+                if !stream.peer_cred().is_ok_and(|c| c.uid() == uid) {
                     continue;
                 }
-                let Ok(permit) = permits.clone().try_acquire_owned() else { drop(stream); continue; };
-                let service = service.clone();
-                let shutdown = shutdown.clone();
+                let Ok(permit) = permits.clone().try_acquire_owned() else { continue; };
+                let (svc, sd) = (service.clone(), shutdown.clone());
                 clients.spawn(async move {
                     let _permit = permit;
-                    let (reader, writer) = stream.into_split();
-                    if let Err(error) = serve(BufReader::new(reader), writer, service, shutdown).await {
-                        eprintln!("client disconnected: {error}");
+                    let (r, w) = stream.into_split();
+                    if let Err(e) = serve(BufReader::new(r), w, svc, sd).await {
+                        eprintln!("client disconnected: {e}");
                     }
                 });
             }
         }
     }
-    // Release the listening socket and lock immediately so a replacement daemon
-    // can bind while existing clients and mutations finish draining.
-    drop(listener);
-    drop(bound);
-    // Connections see the shutdown watch. Do not let stalled clients prevent exit.
+    drop((listener, bound));
     let _ = timeout(Duration::from_secs(5), async {
         while clients.join_next().await.is_some() {}
     })

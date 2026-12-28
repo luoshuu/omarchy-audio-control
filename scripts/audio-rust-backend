@@ -1,17 +1,11 @@
 #!/bin/bash
 # Build and install the backend atomically.
 set -euo pipefail
-
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 source "$ROOT/scripts/.audio-common"
-MANIFEST="$ROOT/backend/Cargo.toml"
-SERVICE=omarchy-audio-control.service
-SOCKET=omarchy-audio-control.socket
-# SHA-256 digests of the pre-unit-state shipped units for legacy upgrades/uninstalls.
-LEGACY_SERVICE_SHA256=84c07ff286984d34cbae69ffa1d0b0c6abb57d84b580168c1ade5eb8df13503b
-LEGACY_SOCKET_SHA256=5f5b4182389291cbab49ecc5e3eb4a1d440af4c465f1780f27eff1ba8de0d4cc
+
 ACTION=${1:-}
-[[ $# -gt 0 ]] && shift
+(( $# )) && shift
 STAGE=""
 BINARY=""
 while (( $# )); do
@@ -21,573 +15,352 @@ while (( $# )); do
     *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
 done
-valid_base_path() {
-  local p=$1
-  [[ $p == /* && $p != / && $p != */.. && $p != */../* && $p != */. && $p != */./* ]]
-}
-if [[ -n $STAGE ]]; then
-  while [[ $STAGE == */ && $STAGE != / ]]; do STAGE=${STAGE%/}; done
-  valid_base_path "$STAGE" || exit 2
-  INSTALL_BASE=$STAGE
-  CONFIG_BASE="$STAGE/.config"
-else
-  INSTALL_BASE=${HOME:?}
-  CONFIG_BASE=${XDG_CONFIG_HOME:-"$HOME/.config"}
-fi
-while [[ $INSTALL_BASE == */ && $INSTALL_BASE != / ]]; do INSTALL_BASE=${INSTALL_BASE%/}; done
-while [[ $CONFIG_BASE == */ && $CONFIG_BASE != / ]]; do CONFIG_BASE=${CONFIG_BASE%/}; done
-valid_base_path "$INSTALL_BASE" && valid_base_path "$CONFIG_BASE" || exit 2
-LIBEXEC_DIR="$INSTALL_BASE/.local/libexec/omarchy-audio-control"
-UNIT_STATE_DIR="$LIBEXEC_DIR/unit-state"
-UNIT_DIR="$CONFIG_BASE/systemd/user"
 
-ensure_dir() {
-  local dir=$1 mode=$2
-  while [[ $dir == */ && $dir != / ]]; do dir=${dir%/}; done
-  [[ -n $dir ]] || dir=/
-  if [[ -d $dir ]]; then
-    return 0
-  fi
-  if [[ -e $dir || -L $dir ]]; then
-    echo "Refusing to use non-directory path: $dir" >&2
-    return 1
-  fi
-  ensure_dir "${dir%/*}" "$mode"
-  mkdir -m "$mode" -- "$dir"
-}
-
-acquire_install_lock() {
-  local sum
-  audio_prepare_private_runtime || return 1
-  sum=$(printf '%s' "$LIBEXEC_DIR" | sha256sum) || return 1
-  audio_open_lock_path \
-    "$AUDIO_CONTROL_PRIVATE_RUNTIME_DIR/audio-backend-install-${sum:0:24}.lock" 9 \
-    "Another audio backend installation is already in progress"
-}
-
-file_sha256() {
-  local out
-  out=$(sha256sum < "$1") || return 1
-  printf '%s\n' "${out%% *}"
-}
-
-is_known_shipped_unit() {
-  local path=$1 unit=$2 sha
-  cmp -s -- "$path" "$ROOT/packaging/systemd/$unit" && return 0
-  sha=$(file_sha256 "$path") || return 1
-  case $unit in
-    "$SERVICE") [[ $sha == "$LEGACY_SERVICE_SHA256" ]] ;;
-    "$SOCKET") [[ $sha == "$LEGACY_SOCKET_SHA256" ]] ;;
-    *) return 1 ;;
-  esac
-}
-
-build_artifacts=""
-
-build() {
-  build_artifacts=$(mktemp)
-  trap '[[ -n ${build_artifacts:-} ]] && rm -f -- "$build_artifacts"' EXIT
-  trap 'exit 129' HUP
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
-  if ! cargo build --locked --release --manifest-path "$MANIFEST" \
-      --message-format=json-render-diagnostics >"$build_artifacts"; then
-    rm -f -- "$build_artifacts"
-    build_artifacts=""
-    trap - EXIT HUP INT TERM
-    return 1
-  fi
-  BINARY=$(python3 - "$build_artifacts" <<'PY'
-import json, sys
-paths = [v['executable'] for line in open(sys.argv[1])
-         if (v := json.loads(line)).get('reason') == 'compiler-artifact'
-         and v.get('executable') and v.get('target', {}).get('name') == 'omarchy-audio-service']
-if len(paths) != 1: raise SystemExit('Could not identify the built backend executable')
-print(paths[0])
-PY
-  )
-  rm -f -- "$build_artifacts"
-  build_artifacts=""
-  trap - EXIT HUP INT TERM
-}
-manager() {
-  if [[ -z $STAGE ]]; then
-    systemctl --user "$@"
-  elif [[ -n ${AUDIO_BACKEND_STAGE_SYSTEMCTL:-} ]]; then
-    [[ $AUDIO_BACKEND_STAGE_SYSTEMCTL == /* ]] || return 2
-    "$AUDIO_BACKEND_STAGE_SYSTEMCTL" "$@"
-  fi
-}
-
-manager_active() {
-  [[ -z $STAGE || -n ${AUDIO_BACKEND_STAGE_SYSTEMCTL:-} ]]
-}
-
-unit_confirmed_stopped() {
-  local unit=$1 rc=0
-  if ! manager_active; then
-    return 0
-  fi
-  manager is-active --quiet "$unit" 2>/dev/null || rc=$?
-  # systemctl is-active exits 3 (inactive/failed) or 4 (unknown/not-found).
-  # Exit 0 means active; exit 1 (or other) means the manager could not be queried.
-  (( rc == 3 || rc == 4 ))
-}
-
-unit_enablement() {
-  local unit=$1 state rc=0
-  if ! manager_active; then
-    printf 'disabled\n'
-    return
-  fi
-  state=$(manager is-enabled "$unit" 2>/dev/null) || rc=$?
-  case $state in
-    enabled|enabled-runtime) ;;
-    disabled|static|indirect|not-found|masked|masked-runtime|generated|transient)
-      state=disabled ;;
-    "")
-      # Some systemd releases report a missing unit only on stderr.
-      [[ ! -e $UNIT_DIR/$unit && ( $rc == 1 || $rc == 4 ) ]] || return 1
-      state=disabled ;;
-    *) return 1 ;;
-  esac
-  printf '%s\n' "$state"
-}
-
-unit_activation() {
-  local unit=$1 enablement active=active rc=3
-  enablement=$(unit_enablement "$unit") || return 1
-  if manager_active; then
-    rc=0
-    manager is-active --quiet "$unit" 2>/dev/null || rc=$?
-  fi
-  case $rc in
-    0) ;;
-    3|4) active=inactive ;;
-    *) return 1 ;;
-  esac
-  printf '%s %s\n' "$enablement" "$active"
-}
-
-restore_unit_activation() {
-  local unit=$1 state=$2 start_action=${3:-start} enablement active
-  read -r enablement active <<<"$state"
-  case $enablement in
-    enabled) manager enable "$unit" || return 1 ;;
-    enabled-runtime) manager enable --runtime "$unit" || return 1 ;;
-  esac
-  if [[ $active == active ]]; then
-    manager "$start_action" "$unit"
-  fi
-}
-
-stop_unit_for_uninstall() {
-  local unit=$1 action=$2 enablement
-  if ! manager_active; then
-    return 0
-  fi
-  if [[ $action == disable ]]; then
-    manager disable --now "$unit" 2>/dev/null || unit_confirmed_stopped "$unit" || return 1
-    enablement=$(unit_enablement "$unit") || return 1
-    case $enablement in
-      enabled-runtime) manager disable --runtime "$unit" ;;
-      disabled) return 0 ;;
-      *) return 1 ;;
-    esac
-  else
-    manager stop "$unit" 2>/dev/null || unit_confirmed_stopped "$unit"
-  fi
-}
-
-rollback_uninstall() {
-  local status=$1 restored=true unit
-  trap - EXIT HUP INT TERM
-  set +e
-  for unit in "$SOCKET" "$SERVICE"; do
-    if [[ -v uninstall_reactivated[$unit] ]]; then
-      stop_unit_for_uninstall "$unit" disable || restored=false
-    fi
-  done
-  for unit in "$SERVICE" "$SOCKET"; do
-    if [[ -v uninstall_replaced[$unit] ]]; then
-      cp -p -- "$uninstall_stage/$unit" "$uninstall_stage/restore" &&
-        mv -Tf -- "$uninstall_stage/restore" "$UNIT_DIR/$unit" || restored=false
-    fi
-  done
-  if [[ -v uninstall_touched[$SOCKET] || -v uninstall_touched[$SERVICE] ]]; then
-    if manager daemon-reload; then
-      for unit in "$SOCKET" "$SERVICE"; do
-        if [[ -v uninstall_touched[$unit] ]]; then
-          restore_unit_activation "$unit" "${uninstall_previous[$unit]}" || restored=false
-        fi
-      done
-    else
-      restored=false
-    fi
-  fi
-  if $restored; then
-    rm -rf -- "$uninstall_stage"
-    echo "Backend removal failed. The previous installation was restored." >&2
-  else
-    echo "Backend removal failed and rollback was incomplete. Backup: $uninstall_stage" >&2
-  fi
-  exit "$status"
-}
-
-# Installed files and the selected release form one upgrade transaction. Run on
-# any failure after the first replacement, including filesystem errors/signals.
-rollback_install() {
-  local status=$1 restored=true unit
-  trap - EXIT HUP INT TERM
-  set +e
-  if $socket_touched; then
-    stop_unit_for_uninstall "$SOCKET" disable || restored=false
-  fi
-  if $daemon_touched && ! unit_confirmed_stopped "$SERVICE"; then
-    stop_unit_for_uninstall "$SERVICE" stop || restored=false
-  fi
-  for unit in "$SERVICE" "$SOCKET"; do
-    if [[ -f $release/previous-units/$unit ]]; then
-      if cp -p -- "$release/previous-units/$unit" "$unit_stage/$unit"; then
-        mv -Tf -- "$unit_stage/$unit" "$UNIT_DIR/$unit" || restored=false
-      else
-        restored=false
-      fi
-    else
-      rm -f -- "$UNIT_DIR/$unit" || restored=false
-    fi
-    if [[ -f $release/previous-units/$unit.installed.sha256 ]]; then
-      if cp -p -- "$release/previous-units/$unit.installed.sha256" "$state_stage/$unit.installed.sha256"; then
-        mv -Tf -- "$state_stage/$unit.installed.sha256" "$UNIT_STATE_DIR/$unit.installed.sha256" || restored=false
-      else
-        restored=false
-      fi
-    else
-      rm -f -- "$UNIT_STATE_DIR/$unit.installed.sha256" || restored=false
-    fi
-    if [[ -f $release/previous-units/$unit.created-original ]]; then
-      rm -f -- "$UNIT_STATE_DIR/$unit.original" "$UNIT_STATE_DIR/$unit.original.activation" || restored=false
-    fi
-  done
-  rm -rf -- "${link_dir:-}" || restored=false
-  if [[ -n $previous ]]; then
-    local restore_link_dir
-    if restore_link_dir=$(mktemp -d "$LIBEXEC_DIR/.current.XXXXXXXX") &&
-        ln -s -- "$previous" "$restore_link_dir/current"; then
-      mv -Tf -- "$restore_link_dir/current" "$LIBEXEC_DIR/current" || restored=false
-    else
-      restored=false
-    fi
-    rm -rf -- "${restore_link_dir:-}"
-  else
-    rm -f -- "$LIBEXEC_DIR/current" || restored=false
-  fi
-  if $daemon_touched; then
-    if manager daemon-reload; then
-      if $socket_touched; then
-        restore_unit_activation "$SOCKET" "$socket_activation" || restored=false
-      fi
-      # Installation only changes the service's running state.
-      restore_unit_activation "$SERVICE" "disabled ${service_activation##* }" restart || restored=false
-    else
-      restored=false
-    fi
-  fi
-  rm -rf -- "${unit_stage:-}" "${state_stage:-}"
-  rmdir -- "$UNIT_STATE_DIR" 2>/dev/null || true
-  if $restored; then
-    rm -rf -- "$release"
-    rmdir -- "$LIBEXEC_DIR/releases" "$LIBEXEC_DIR" 2>/dev/null || true
-    echo "Backend installation failed; the previous installation was restored" >&2
-  else
-    echo "Backend installation failed; rollback was incomplete (backup: $release/previous-units)" >&2
-  fi
-  exit "$status"
-}
+audio_trim_slashes STAGE
+INSTALL_BASE=${STAGE:-${HOME:?}}
+[[ -n $STAGE ]] && CONFIG_BASE="$STAGE/.config" || CONFIG_BASE=${XDG_CONFIG_HOME:-"$HOME/.config"}
+audio_trim_slashes INSTALL_BASE
+audio_trim_slashes CONFIG_BASE
+for base in "$INSTALL_BASE" "$CONFIG_BASE"; do
+  [[ $base == /* && $base != / && $base/ != */../* && $base/ != */./* ]] || exit 2
+done
 
 case $ACTION in
-  build)
-    [[ -z $BINARY && -z $STAGE ]] || exit 2
-    build
-    echo "$BINARY"
-    ;;
-  install)
-    acquire_install_lock
-    if [[ -z $BINARY ]]; then build; fi
-    [[ $BINARY == /* && -f $BINARY && -x $BINARY ]] || {
-      echo "--binary requires an absolute executable path" >&2; exit 2;
-    }
-    [[ ! -L $LIBEXEC_DIR ]] || {
-      echo "Refusing to use symlinked libexec directory" >&2; exit 1;
-    }
-    [[ ! -L $LIBEXEC_DIR/releases ]] || {
-      echo "Refusing to use symlinked releases directory" >&2; exit 1;
-    }
-    [[ ! -L $UNIT_STATE_DIR ]] || {
-      echo "Refusing to use symlinked unit state directory" >&2; exit 1;
-    }
-    [[ ! -e $LIBEXEC_DIR/current || -L $LIBEXEC_DIR/current ]] || {
-      echo "Refusing to replace an unmanaged current release" >&2; exit 1;
-    }
-    for unit in "$SERVICE" "$SOCKET"; do
-      if [[ -e $UNIT_DIR/$unit || -L $UNIT_DIR/$unit ]]; then
-        [[ -f $UNIT_DIR/$unit && ! -L $UNIT_DIR/$unit ]] || {
-          echo "Refusing to replace a non-regular user unit" >&2; exit 1;
-        }
-      fi
-      for suffix in installed.sha256 original original.activation; do
-        if [[ -e $UNIT_STATE_DIR/$unit.$suffix || -L $UNIT_STATE_DIR/$unit.$suffix ]]; then
-          [[ -f $UNIT_STATE_DIR/$unit.$suffix && ! -L $UNIT_STATE_DIR/$unit.$suffix ]] || {
-            echo "Refusing to use non-regular unit state file" >&2; exit 1;
-          }
-        fi
-      done
-    done
-    [[ ! -L $UNIT_DIR ]] || {
-      echo "Refusing to use symlinked systemd user unit directory" >&2; exit 1;
-    }
-    if [[ -d $UNIT_DIR ]]; then
-      unit_dir_mode=$(stat -c '%a' -- "$UNIT_DIR" 2>/dev/null) || exit 1
-      [[ $unit_dir_mode =~ ^[0-7]{3,4}$ ]] && (( (8#${unit_dir_mode: -3} & 0022) == 0 )) && [[ -O $UNIT_DIR ]] || {
-        echo "Refusing to use writable systemd user unit directory" >&2; exit 1;
-      }
-    fi
-    ensure_dir "$LIBEXEC_DIR/releases" 755
-    ensure_dir "$UNIT_DIR" 755
-    ensure_dir "$CONFIG_BASE/omarchy" 700
-    unit_stage=""
-    state_stage=""
-    link_dir=""
-    release=$(mktemp -d "$LIBEXEC_DIR/releases/release.XXXXXXXX")
-    trap 'rm -rf -- "${unit_stage:-}" "${state_stage:-}" "${link_dir:-}" "$release"; rmdir -- "$UNIT_STATE_DIR" "$LIBEXEC_DIR/releases" "$LIBEXEC_DIR" 2>/dev/null || true' EXIT
-    trap 'exit 129' HUP
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-    ensure_dir "$UNIT_STATE_DIR" 700
-    [[ -d $UNIT_STATE_DIR && ! -L $UNIT_STATE_DIR ]] || {
-      echo "Refusing to use symlinked unit state directory" >&2; exit 1;
-    }
-    chmod 755 -- "$release"
-    install -m 755 -- "$BINARY" "$release/omarchy-audio-service"
-    touch "$release/.audio-control-release"
-    previous=$(readlink -- "$LIBEXEC_DIR/current" || true)
-    daemon_touched=false
-    socket_touched=false
-    if ! service_activation=$(unit_activation "$SERVICE") ||
-       ! socket_activation=$(unit_activation "$SOCKET"); then
-      echo "Could not read the systemd user unit state" >&2
-      exit 1
-    fi
-    mkdir -m 700 -- "$release/previous-units"
-    unit_stage=$(mktemp -d "$UNIT_DIR/.audio-backend.XXXXXXXX")
-    state_stage=$(mktemp -d "$UNIT_STATE_DIR/.stage.XXXXXXXX")
-    for unit in "$SERVICE" "$SOCKET"; do
-      replace=true
-      if [[ -e $UNIT_DIR/$unit ]]; then
-        cp -p -- "$UNIT_DIR/$unit" "$release/previous-units/$unit"
-      fi
-      if [[ -f $UNIT_STATE_DIR/$unit.installed.sha256 ]]; then
-        cp -p -- "$UNIT_STATE_DIR/$unit.installed.sha256" "$release/previous-units/$unit.installed.sha256"
-        if [[ -f $release/previous-units/$unit ]]; then
-          expected_sha=$(<"$UNIT_STATE_DIR/$unit.installed.sha256")
-          current_sha=$(file_sha256 "$release/previous-units/$unit")
-          if [[ $current_sha != "$expected_sha" ]]; then
-            # Preserve user customizations made after the previous installation.
-            replace=false
-          fi
-        fi
-      elif [[ -f $release/previous-units/$unit ]]; then
-        if [[ -z $previous ]]; then
-          if [[ ! -e $UNIT_STATE_DIR/$unit.original ]]; then
-            cp -p -- "$release/previous-units/$unit" "$state_stage/$unit.original"
-            touch "$release/previous-units/$unit.created-original"
-            if manager_active; then
-              if [[ $unit == "$SERVICE" ]]; then activation=$service_activation
-              else activation=$socket_activation
-              fi
-              printf '%s\n' "$activation" >"$state_stage/$unit.original.activation"
-              chmod 600 -- "$state_stage/$unit.original.activation"
-            fi
-          fi
-        elif ! is_known_shipped_unit "$release/previous-units/$unit" "$unit"; then
-          # Preserve user edits made on top of a legacy pre-unit-state install.
-          replace=false
-        fi
-      fi
-      if $replace; then
-        install -m 644 -- "$ROOT/packaging/systemd/$unit" "$unit_stage/$unit"
-        file_sha256 "$unit_stage/$unit" >"$state_stage/$unit.installed.sha256"
-        chmod 600 -- "$state_stage/$unit.installed.sha256"
-      fi
-    done
-    link_dir=$(mktemp -d "$LIBEXEC_DIR/.current.XXXXXXXX")
-    link="$link_dir/current"
-    ln -s -- "releases/${release##*/}" "$link"
-    trap 'rollback_install "$?"' EXIT
-    trap 'exit 129' HUP
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-    for unit in "$SERVICE" "$SOCKET"; do
-      if [[ -f $state_stage/$unit.original ]]; then
-        mv -Tf -- "$state_stage/$unit.original" "$UNIT_STATE_DIR/$unit.original"
-      fi
-      if [[ -f $state_stage/$unit.original.activation ]]; then
-        mv -Tf -- "$state_stage/$unit.original.activation" "$UNIT_STATE_DIR/$unit.original.activation"
-      fi
-      if [[ -f $unit_stage/$unit ]]; then
-        mv -Tf -- "$unit_stage/$unit" "$UNIT_DIR/$unit"
-      fi
-      if [[ -f $state_stage/$unit.installed.sha256 ]]; then
-        mv -Tf -- "$state_stage/$unit.installed.sha256" "$UNIT_STATE_DIR/$unit.installed.sha256"
-      fi
-    done
-    mv -Tf -- "$link" "$LIBEXEC_DIR/current"
-    rm -rf -- "$link_dir"
-    link_dir=""
-    daemon_touched=true
-    manager daemon-reload
-    socket_touched=true
-    manager enable --now "$SOCKET"
-    if [[ $service_activation == *' active' ]]; then
-      manager restart "$SERVICE"
-    fi
-    trap - EXIT HUP INT TERM
-    rm -rf -- "$unit_stage" "$state_stage"
-    # Prune stale releases while keeping the current and previous releases.
-    previous_name=${previous#releases/}
-    for old_release in "$LIBEXEC_DIR"/releases/release.*; do
-      [[ -d $old_release && ! -L $old_release && -f $old_release/.audio-control-release ]] || continue
-      old_name=${old_release##*/}
-      if [[ $old_name != "${release##*/}" && $old_name != "$previous_name" ]]; then
-        rm -rf -- "$old_release"
-      fi
-    done
-    echo "Installed $LIBEXEC_DIR/current"
-    ;;
-  uninstall)
-    [[ -z $BINARY ]] || { echo "--binary is not valid for uninstall" >&2; exit 2; }
-    acquire_install_lock
-    [[ ! -L $LIBEXEC_DIR ]] || {
-      echo "Refusing to use symlinked libexec directory" >&2; exit 1;
-    }
-    [[ ! -L $LIBEXEC_DIR/releases ]] || {
-      echo "Refusing to use symlinked releases directory" >&2; exit 1;
-    }
-    [[ ! -L $UNIT_STATE_DIR ]] || {
-      echo "Refusing to use symlinked unit state directory" >&2; exit 1;
-    }
-    had_current=false
-    changed=false
-    if [[ -L $LIBEXEC_DIR/current ]]; then had_current=true; changed=true; fi
-    if [[ -d $UNIT_STATE_DIR ]]; then changed=true; fi
-    for release in "$LIBEXEC_DIR"/releases/release.*; do
-      [[ -d $release && ! -L $release && -f $release/.audio-control-release ]] || continue
-      changed=true
-      break
-    done
-    $changed || exit 0
-    manager daemon-reload || {
-      echo "Cannot reach the systemd user manager. The installation was retained." >&2
-      exit 1
-    }
-
-    declare -A uninstall_action=() uninstall_previous=() uninstall_original=()
-    declare -A uninstall_touched=() uninstall_replaced=() uninstall_reactivated=()
-    uninstall_stage_parent=$LIBEXEC_DIR
-    [[ ! -d $UNIT_DIR ]] || uninstall_stage_parent=$UNIT_DIR
-    uninstall_stage=$(mktemp -d "$uninstall_stage_parent/.audio-backend-uninstall.XXXXXXXX")
-    trap 'rm -rf -- "$uninstall_stage"' EXIT
-    trap 'exit 129' HUP
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-    for unit in "$SERVICE" "$SOCKET"; do
-      # Stop previously installed units even after edits. Keep edited files and
-      # account for loaded units and enablement links after a file is removed.
-      if [[ -e $UNIT_DIR/$unit || -L $UNIT_DIR/$unit ]]; then
-        [[ -f $UNIT_DIR/$unit && ! -L $UNIT_DIR/$unit ]] || continue
-        present=true
-      else
-        present=false
-      fi
-      if [[ -f $UNIT_STATE_DIR/$unit.installed.sha256 && ! -L $UNIT_STATE_DIR/$unit.installed.sha256 ]]; then
-        if $present; then
-          expected_sha=$(<"$UNIT_STATE_DIR/$unit.installed.sha256")
-          current_sha=$(file_sha256 "$UNIT_DIR/$unit")
-          [[ $current_sha == "$expected_sha" ]] || present=false
-        fi
-      elif $had_current && [[ ! -d $UNIT_STATE_DIR ]]; then
-        ! $present || is_known_shipped_unit "$UNIT_DIR/$unit" "$unit" || continue
-      else
-        continue
-      fi
-      if $present; then
-        cp -p -- "$UNIT_DIR/$unit" "$uninstall_stage/$unit"
-        if [[ -f $UNIT_STATE_DIR/$unit.original && ! -L $UNIT_STATE_DIR/$unit.original ]]; then
-          cp -p -- "$UNIT_STATE_DIR/$unit.original" "$uninstall_stage/$unit.original"
-          if [[ -f $UNIT_STATE_DIR/$unit.original.activation && ! -L $UNIT_STATE_DIR/$unit.original.activation ]]; then
-            activation=$(<"$UNIT_STATE_DIR/$unit.original.activation")
-            if [[ ! $activation =~ ^(enabled|enabled-runtime|disabled)\ (active|inactive)$ ]]; then
-              echo "Invalid saved activation state for $unit" >&2
-              exit 1
-            fi
-            uninstall_original[$unit]=$activation
-          fi
-        fi
-      fi
-      if ! uninstall_previous[$unit]=$(unit_activation "$unit"); then
-        echo "Could not read the systemd user unit state for $unit" >&2
-        exit 1
-      fi
-      uninstall_action[$unit]=stop
-      if [[ $unit == "$SOCKET" || -v uninstall_original[$unit] ]]; then
-        uninstall_action[$unit]=disable
-      fi
-    done
-    trap 'rollback_uninstall "$?"' EXIT
-    trap 'exit 129' HUP
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-    for unit in "$SOCKET" "$SERVICE"; do
-      [[ -v uninstall_action[$unit] ]] || continue
-      uninstall_touched[$unit]=1
-      if ! stop_unit_for_uninstall "$unit" "${uninstall_action[$unit]}"; then
-        echo "Could not stop or disable $unit" >&2
-        exit 1
-      fi
-    done
-    for unit in "$SERVICE" "$SOCKET"; do
-      [[ -f $uninstall_stage/$unit ]] || continue
-      uninstall_replaced[$unit]=1
-      if [[ -f $uninstall_stage/$unit.original ]]; then
-        mv -Tf -- "$uninstall_stage/$unit.original" "$UNIT_DIR/$unit"
-      else
-        rm -f -- "$UNIT_DIR/$unit"
-      fi
-    done
-    manager daemon-reload
-    for unit in "$SOCKET" "$SERVICE"; do
-      [[ -v uninstall_original[$unit] ]] || continue
-      uninstall_reactivated[$unit]=1
-      restore_unit_activation "$unit" "${uninstall_original[$unit]}"
-    done
-    trap - EXIT HUP INT TERM
-    rm -rf -- "$uninstall_stage"
-    if $had_current; then
-      rm -f -- "$LIBEXEC_DIR/current"
-    fi
-    if [[ -d $UNIT_STATE_DIR && ! -L $UNIT_STATE_DIR ]]; then
-      rm -rf -- "$UNIT_STATE_DIR"
-    fi
-    for release in "$LIBEXEC_DIR"/releases/release.*; do
-      [[ -d $release && ! -L $release && -f $release/.audio-control-release ]] || continue
-      changed=true
-      rm -rf -- "$release"
-    done
-    rmdir -- "$LIBEXEC_DIR/releases" "$LIBEXEC_DIR" 2>/dev/null || true
-    ;;
-  status)
+  build|status)
     [[ -z $STAGE && -z $BINARY ]] || exit 2
-    manager status "$SOCKET" "$SERVICE"
+    [[ $ACTION == build ]] || exec systemctl --user status omarchy-audio-control.socket omarchy-audio-control.service
     ;;
-  *) echo "Usage: ${0##*/} build|install|uninstall|status [--stage ABSOLUTE_DIR] [--binary ABSOLUTE_FILE]" >&2; exit 2 ;;
+  install) ;;
+  uninstall) [[ -z $BINARY ]] || { echo "--binary is not valid for uninstall" >&2; exit 2; } ;;
+  *)
+    echo "Usage: ${0##*/} build|install|uninstall|status [--stage ABSOLUTE_DIR] [--binary ABSOLUTE_FILE]" >&2
+    exit 2
+    ;;
 esac
+
+if [[ $ACTION != build ]]; then
+  audio_prepare_private_runtime || exit 1
+  lock_sum=$(printf '%s' "$INSTALL_BASE/.local/libexec/omarchy-audio-control" | sha256sum)
+  audio_open_lock_path "$AUDIO_CONTROL_PRIVATE_RUNTIME_DIR/audio-backend-install-${lock_sum:0:24}.lock" 9 \
+    "Another audio backend installation is already in progress" || exit 1
+fi
+
+exec python3 -S - "$ROOT" "$ACTION" "$INSTALL_BASE" "$CONFIG_BASE" "$STAGE" "$BINARY" <<'PY'
+import hashlib
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+from contextlib import contextmanager
+from pathlib import Path
+from tempfile import mkdtemp
+
+_, root, ACTION, home, config, STAGE, BINARY = sys.argv
+ROOT = Path(root)
+LIBEXEC = Path(home) / '.local/libexec/omarchy-audio-control'
+RELEASES = LIBEXEC / 'releases'
+STATE = LIBEXEC / 'unit-state'
+UNITS_DIR = Path(config) / 'systemd/user'
+CUR = LIBEXEC / 'current'
+SERVICE = 'omarchy-audio-control.service'
+SOCKET = 'omarchy-audio-control.socket'
+UNITS = (SERVICE, SOCKET)
+SFXS = ('original', 'original.activation', 'installed.sha256')
+LEGACY_SHA = {
+    SERVICE: '84c07ff286984d34cbae69ffa1d0b0c6abb57d84b580168c1ade5eb8df13503b',
+    SOCKET: '5f5b4182389291cbab49ecc5e3eb4a1d440af4c465f1780f27eff1ba8de0d4cc',
+}
+DISABLED = {'disabled', 'static', 'indirect', 'not-found', 'masked', 'masked-runtime', 'generated', 'transient'}
+STAGE_CTL = os.environ.get('AUDIO_BACKEND_STAGE_SYSTEMCTL', '')
+if STAGE and STAGE_CTL and not STAGE_CTL.startswith('/'):
+    raise SystemExit(2)
+MANAGER = ([STAGE_CTL] if STAGE_CTL else []) if STAGE else ['systemctl', '--user']
+
+def handle_signal(signum, _frame):
+    raise SystemExit(128 + signum)
+
+for _sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+    signal.signal(_sig, handle_signal)
+
+def die(msg, code=1):
+    print(msg, file=sys.stderr)
+    raise SystemExit(code)
+
+def is_reg(p):
+    return p.is_file() and not p.is_symlink()
+
+def sf(u, kind):
+    return STATE / f'{u}.{kind}'
+
+def sha256_hex(data):
+    return hashlib.sha256(data).hexdigest()
+
+def put_file(dst, data, mode):
+    dst.write_bytes(data)
+    dst.chmod(mode)
+
+def ensure_dir(p, mode):
+    if p.is_dir():
+        return
+    if os.path.lexists(p):
+        die(f'Refusing to use non-directory path: {p}')
+    ensure_dir(p.parent, mode)
+    p.mkdir(mode=mode)
+    p.chmod(mode)
+
+def managed_releases():
+    return [p for p in RELEASES.glob('release.*') if p.is_dir() and not p.is_symlink()
+            and (p / '.audio-control-release').is_file()]
+
+def unit_unmodified(u, path, allow_legacy):
+    sha_f = sf(u, 'installed.sha256')
+    if is_reg(sha_f):
+        expected = sha_f.read_bytes().rstrip(b'\n')
+        return 'managed', not path.is_file() or sha256_hex(path.read_bytes()).encode() == expected
+    if not allow_legacy:
+        return 'none', False
+    data = path.read_bytes() if path.is_file() else None
+    shipped = (ROOT / 'packaging/systemd' / u).read_bytes()
+    return 'legacy', data is None or data == shipped or sha256_hex(data) == LEGACY_SHA[u]
+
+def mgr(*args, check=True, **options):
+    if MANAGER:
+        return subprocess.run([*MANAGER, *args], check=check, text=True, **options)
+
+def active_status(u):
+    return mgr('is-active', '--quiet', u, check=False, stderr=subprocess.DEVNULL).returncode if MANAGER else 3
+
+def enabled_state(u):
+    res = mgr('is-enabled', u, check=False, capture_output=True)
+    val = res.stdout.rstrip('\n')
+    if val in ('enabled', 'enabled-runtime'):
+        return val
+    if val in DISABLED or (not val and not (UNITS_DIR / u).exists() and res.returncode in (1, 4)):
+        return 'disabled'
+
+def unit_state(u, err):
+    en = enabled_state(u) if MANAGER else 'disabled'
+    rc = active_status(u)
+    if en is None or rc not in (0, 3, 4):
+        die(err)
+    return en, ('active' if rc == 0 else 'inactive')
+
+def restore_act(u, state, start='start'):
+    en, act = state
+    if en in ('enabled', 'enabled-runtime'):
+        mgr('enable', *(['--runtime'] if en == 'enabled-runtime' else []), u)
+    if act == 'active':
+        mgr(start, u)
+
+def stop_unit(u, action='disable'):
+    if not MANAGER or (action == 'if-running' and active_status(u) in (3, 4)):
+        return
+    cmd = ('disable', '--now', u) if action == 'disable' else ('stop', u)
+    if mgr(*cmd, check=False, stderr=subprocess.DEVNULL).returncode and active_status(u) not in (3, 4):
+        die(f'Could not stop or disable {u}')
+    if action == 'disable':
+        en = enabled_state(u)
+        if en == 'enabled-runtime':
+            mgr('disable', '--runtime', u)
+        elif en != 'disabled':
+            die(f'Could not stop or disable {u}')
+
+def build_backend():
+    import json
+    try:
+        res = subprocess.run([
+            'cargo', 'build', '--locked', '--release', '--manifest-path', ROOT / 'backend/Cargo.toml',
+            '--message-format=json-render-diagnostics',
+        ], stdout=subprocess.PIPE, text=True, check=True)
+    except (subprocess.CalledProcessError, OSError):
+        raise SystemExit(1)
+    paths = [
+        v['executable'] for line in res.stdout.splitlines()
+        if (v := json.loads(line)).get('reason') == 'compiler-artifact'
+        and v.get('executable') and v.get('target', {}).get('name') == 'omarchy-audio-service'
+    ]
+    if len(paths) != 1:
+        die('Could not identify the built backend executable')
+    return paths[0]
+
+def swap_current(target):
+    link = LIBEXEC / f'.current.{os.getpid()}.{os.urandom(4).hex()}'
+    link.symlink_to(target)
+    os.replace(link, CUR)
+
+def replace_file(src, dst, stage=None):
+    if not src.exists():
+        dst.unlink(missing_ok=True)
+        return
+    if stage:
+        shutil.copy2(src, stage)
+    subprocess.run(['mv', '-Tf', '--', stage or src, dst], check=True)
+
+def run_all(fns):
+    ok = True
+    for fn in fns:
+        try:
+            fn()
+        except (Exception, SystemExit):
+            ok = False
+    return ok
+
+@contextmanager
+def transaction(ok_msg, fail_msg, ok_clean, always_clean=()):
+    tx = {'stop': [], 'fs': [], 'act': []}
+    try:
+        yield tx
+    except BaseException as exc:
+        code = exc.code if isinstance(exc, SystemExit) else 1
+        if isinstance(exc, subprocess.CalledProcessError):
+            code = exc.returncode if exc.returncode > 0 else 128 - exc.returncode
+        if not any(tx.values()):
+            run_all([*always_clean, *ok_clean])
+            raise SystemExit(code)
+        # Attempt every file restore even when stopping a unit failed.
+        ok = run_all(tx['stop'] + tx['fs'])
+        if tx['act']:
+            ok = run_all([lambda: mgr('daemon-reload')]) and run_all(tx['act']) and ok
+        run_all(always_clean)
+        if ok:
+            run_all(ok_clean)
+        die(ok_msg if ok else fail_msg, code)
+    run_all(always_clean)
+
+def do_install():
+    binary = Path(BINARY or build_backend())
+    if not (binary.is_absolute() and binary.is_file() and os.access(binary, os.X_OK)):
+        die('--binary requires an absolute executable path', 2)
+    if CUR.exists() and not CUR.is_symlink():
+        die('Refusing to replace an unmanaged current release')
+    if any(os.path.lexists(p) and not is_reg(p) for u in UNITS for p in (UNITS_DIR / u, *(sf(u, s) for s in SFXS))):
+        die('Refusing to use non-regular user unit or state file')
+    if UNITS_DIR.is_dir() and ((UNITS_DIR.stat().st_mode & 0o022) or UNITS_DIR.stat().st_uid != os.getuid()):
+        die('Refusing to use writable systemd user unit directory')
+    for d, mode in ((RELEASES, 0o755), (UNITS_DIR, 0o755), (Path(config) / 'omarchy', 0o700)):
+        ensure_dir(d, mode)
+    previous = os.readlink(CUR) if CUR.is_symlink() else ''
+    release = Path(mkdtemp(prefix='release.', dir=RELEASES))
+    cleanup = [STATE.rmdir]
+    restores = []
+    fail_msg = f'Backend installation failed; rollback was incomplete (backup: {release}/previous-units)'
+    with transaction(
+        'Backend installation failed; the previous installation was restored', fail_msg,
+        [lambda: shutil.rmtree(release), RELEASES.rmdir, LIBEXEC.rmdir], cleanup,
+    ) as tx:
+        ensure_dir(STATE, 0o700)
+        release.chmod(0o755)
+        shutil.copyfile(binary, release / 'omarchy-audio-service').chmod(0o755)
+        (release / '.audio-control-release').touch()
+        act = {u: unit_state(u, 'Could not read the systemd user unit state') for u in UNITS}
+        prev_dir = release / 'previous-units'
+        ensure_dir(prev_dir, 0o700)
+        u_stage = Path(mkdtemp(prefix='.audio-backend.', dir=UNITS_DIR))
+        cleanup.insert(0, lambda: shutil.rmtree(u_stage))
+        s_stage = Path(mkdtemp(prefix='.stage.', dir=STATE))
+        cleanup.insert(0, lambda: shutil.rmtree(s_stage))
+        for u in UNITS:
+            prev_u = prev_dir / u
+            sha_name = f'{u}.installed.sha256'
+            if (UNITS_DIR / u).exists():
+                shutil.copy2(UNITS_DIR / u, prev_u)
+            kind, ok_match = unit_unmodified(u, prev_u, bool(previous))
+            if kind == 'managed':
+                shutil.copy2(sf(u, 'installed.sha256'), prev_dir / sha_name)
+            if kind == 'none' and prev_u.is_file() and not sf(u, 'original').exists():
+                shutil.copy2(prev_u, s_stage / f'{u}.original')
+                for suffix in ('original', 'original.activation'):
+                    restores.append(lambda p=sf(u, suffix): p.unlink(missing_ok=True))
+                if MANAGER:
+                    put_file(s_stage / f'{u}.original.activation', (' '.join(act[u]) + '\n').encode(), 0o600)
+            if ok_match or kind == 'none':
+                shipped = (ROOT / 'packaging/systemd' / u).read_bytes()
+                put_file(u_stage / u, shipped, 0o644)
+                put_file(s_stage / sha_name, (sha256_hex(shipped) + '\n').encode(), 0o600)
+            for name, stage, dest in ((u, u_stage, UNITS_DIR), (sha_name, s_stage, STATE)):
+                restores.append(lambda n=name, s=stage, d=dest: replace_file(prev_dir / n, d / n, s / n))
+        restores.append(lambda: swap_current(previous) if previous else CUR.unlink(missing_ok=True))
+        tx['fs'] = restores
+        for u in UNITS:
+            for suffix in SFXS:
+                src = s_stage / f'{u}.{suffix}'
+                if src.is_file():
+                    os.replace(src, sf(u, suffix))
+            if (u_stage / u).is_file():
+                replace_file(u_stage / u, UNITS_DIR / u)
+        swap_current(f'releases/{release.name}')
+        tx['stop'].append(lambda: stop_unit(SERVICE, 'if-running'))
+        tx['act'].append(lambda: restore_act(SERVICE, ('disabled', act[SERVICE][1]), 'restart'))
+        mgr('daemon-reload')
+        tx['stop'].insert(0, lambda: stop_unit(SOCKET))
+        tx['act'].insert(0, lambda: restore_act(SOCKET, act[SOCKET]))
+        mgr('enable', '--now', SOCKET)
+        if act[SERVICE][1] == 'active':
+            mgr('restart', SERVICE)
+    for old in managed_releases():
+        if old.name not in (release.name, previous.removeprefix('releases/')):
+            shutil.rmtree(old, ignore_errors=True)
+    print(f'Installed {CUR}')
+
+def do_uninstall():
+    had_current = CUR.is_symlink()
+    if not (had_current or STATE.is_dir() or managed_releases()):
+        return
+    if MANAGER and mgr('daemon-reload', check=False).returncode:
+        die('Cannot reach the systemd user manager. The installation was retained.')
+    stage = Path(mkdtemp(prefix='.audio-backend-uninstall.', dir=UNITS_DIR if UNITS_DIR.is_dir() else LIBEXEC))
+    prev_act = {}
+    orig_act = {}
+    with transaction(
+        'Backend removal failed. The previous installation was restored.',
+        f'Backend removal failed and rollback was incomplete. Backup: {stage}', [lambda: shutil.rmtree(stage)],
+    ) as tx:
+        for u in UNITS:
+            up = UNITS_DIR / u
+            if os.path.lexists(up) and not is_reg(up):
+                continue
+            kind, ok_match = unit_unmodified(u, up, had_current and not STATE.is_dir())
+            if kind == 'none' or (kind == 'legacy' and not ok_match):
+                continue
+            if is_reg(up) and ok_match:
+                shutil.copy2(up, stage / u)
+                if is_reg(sf(u, 'original')):
+                    shutil.copy2(sf(u, 'original'), stage / f'{u}.original')
+                    act_file = sf(u, 'original.activation')
+                    if is_reg(act_file):
+                        raw = act_file.read_bytes().decode('utf-8', 'surrogateescape').removesuffix('\n')
+                        match = re.fullmatch(r'(enabled|enabled-runtime|disabled) (active|inactive)', raw)
+                        if not match:
+                            die(f'Invalid saved activation state for {u}')
+                        orig_act[u] = match.groups()
+            prev_act[u] = unit_state(u, f'Could not read the systemd user unit state for {u}')
+        for u in (SOCKET, SERVICE):
+            if u in prev_act:
+                tx['act'].append(lambda u=u: restore_act(u, prev_act[u]))
+                stop_unit(u, 'disable' if u == SOCKET or u in orig_act else 'stop')
+        for u in UNITS:
+            if (stage / u).is_file():
+                tx['fs'].append(lambda u=u: replace_file(stage / u, UNITS_DIR / u, stage / 'restore'))
+                replace_file(stage / f'{u}.original', UNITS_DIR / u)
+        mgr('daemon-reload')
+        for u in (SOCKET, SERVICE):
+            if u in orig_act:
+                tx['stop'].append(lambda u=u: stop_unit(u))
+                restore_act(u, orig_act[u])
+    if had_current:
+        CUR.unlink(missing_ok=True)
+    for p in (stage, STATE, *managed_releases()):
+        shutil.rmtree(p, ignore_errors=True)
+    run_all([RELEASES.rmdir, LIBEXEC.rmdir])
+
+if ACTION == 'build':
+    print(build_backend())
+elif any(d.is_symlink() for d in (LIBEXEC, RELEASES, STATE)) or (ACTION == 'install' and UNITS_DIR.is_symlink()):
+    die('Refusing to use symlinked installation directory')
+elif ACTION == 'install':
+    do_install()
+else:
+    do_uninstall()
+PY

@@ -65,9 +65,15 @@ assert.equal(notifications.length, 5, 'A missing notify-send must stay silent')
 
 for (const owner of observers) owner.notificationsAvailable = true
 update([])
+// Properties reported by Quickshell for PipeWire's source-duplicate-FL filter.
+const filterProps = {
+  'media.class': 'Stream/Input/Audio', 'node.virtual': 'true', 'node.passive': 'true',
+  'node.group': 'filter-chain-2706-8', 'node.link-group': 'filter-chain-2706-8'
+}
 const monitors = [
   { 'stream.monitor': 'true' }, { 'stream.monitor': '1' }, { 'media.category': 'Monitor' },
-  { 'stream.capture.sink': 'true' }, { 'stream.capture.sink': '1' }
+  { 'stream.capture.sink': 'true' }, { 'stream.capture.sink': '1' },
+  filterProps
 ].map((properties, index) => ({
   name: `Desktop meter ${index}`, isStream: true, isSink: false, ready: true, audio: {}, properties
 }))
@@ -77,9 +83,23 @@ const microphone = {
 }
 function microphoneLabels(nodes) {
   const { recordingStreams } = Model.classifyAudioNodes(nodes)
-  return Model.uniqueRecordingStreamLabels(Model.microphoneRecordingStreams(recordingStreams))
+  return Model.uniqueRecordingStreamLabels(Model.microphoneRecordingStreams(Model.readyAudioNodes(recordingStreams)))
 }
-assert.deepEqual(microphoneLabels(monitors), [], 'Desktop meters must stay out of the microphone badge')
+assert.deepEqual(microphoneLabels(monitors), [], 'Desktop meters and passive filters must leave the badge idle')
+const filter = monitors.at(-1)
+assert.deepEqual(Model.classifyAudioNodes([filter]).recordingStreams, [filter], 'Filter remains available for routing')
+for (const props of [
+  { 'node.link-group': filterProps['node.link-group'] },
+  { ...filterProps, 'node.passive': 'false' },
+  { ...filterProps, 'node.virtual': '0' },
+  { ...filterProps, 'node.group': 'another-group' },
+  { ...filterProps, 'node.group': 'filter-chain-chat', 'node.link-group': 'filter-chain-chat' },
+  ...Object.keys(filterProps).map(key => ({ ...filterProps, [key]: undefined }))
+]) {
+  const recorder = { ...microphone, properties: { ...microphone.properties, ...props } }
+  assert.deepEqual(microphoneLabels([filter, recorder]), ['Microphone app'],
+    'Ambiguous filter metadata must leave the recorder visible: ' + JSON.stringify(props))
+}
 update(microphoneLabels(monitors))
 assert.equal(notifications.length, 5, 'Desktop meters must stay silent')
 update(microphoneLabels([...monitors, microphone]))
@@ -94,4 +114,12 @@ const cappedBody = notifications[6].at(-1)
 assert(cappedBody.length <= 1024, `Notification body exceeded 1024 chars: ${cappedBody.length}`)
 assert(!/&[a-z]*$/.test(cappedBody), 'Truncation must not split an XML entity')
 
-console.log('PASS: one shared capture sender, rapid changes, restart, notification preference and desktop monitors')
+update(microphoneLabels([filter]))
+const active = { ...microphone, properties: { ...filterProps, ...microphone.properties, 'node.passive': '0' } }
+update(microphoneLabels([filter, active]))
+assert.equal(notifications.length, 8, 'An active recorder sharing a filter group must still notify')
+assert.equal(notifications.at(-1).at(-1), 'Microphone app is now using the microphone.')
+update(microphoneLabels([filter]))
+assert.equal(notifications.length, 8, 'Leaving only the passive filter must not start another capture')
+
+console.log('PASS: one shared capture sender, rapid changes, restart, notification preference, monitors and passive filters')

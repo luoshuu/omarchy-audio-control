@@ -1,23 +1,26 @@
 // Transport state only. Audio policy and graph ownership live in Rust.
-var VERSION = 1
-var MAX_FRAME = 262144
-var MAX_SNAPSHOT = 8388608
-var MAX_PENDING = 32
+const VERSION = 1
+const MAX_FRAME = 262144
+const MAX_SNAPSHOT = 8388608
+const MAX_PENDING = 32
+const RE_NON_ASCII = /[^\x00-\x7f]/
+const RE_METHOD = /^[a-z._]{1,128}$/
 
-function own(object, key) { return Object.prototype.hasOwnProperty.call(object, key) }
-function object(value) { return value !== null && typeof value === "object" && !Array.isArray(value) }
-function integer(value) { return typeof value === "number" && isFinite(value) && Math.floor(value) === value }
-function failure(code, message, unknown) {
-  return { code: code, message: message, outcome: unknown ? "unknown" : "rejected" }
-}
+const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k)
+const isObject = v => v !== null && typeof v === "object" && !Array.isArray(v)
+const isInteger = v => typeof v === "number" && isFinite(v) && Math.floor(v) === v
+const isControl = m => m === "hello" || m === "health" || m === "state.subscribe"
+const failure = (code, message, unknown) => ({ code, message, outcome: unknown ? "unknown" : "rejected" })
+
 function utf8Length(value) {
-  var count = 0
-  for (var i = 0; i < value.length; i++) {
-    var c = value.charCodeAt(i)
+  if (!RE_NON_ASCII.test(value)) return value.length
+  let count = 0
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i)
     if (c < 128) count++
     else if (c < 2048) count += 2
     else if (c >= 0xd800 && c <= 0xdbff && i + 1 < value.length
-      && value.charCodeAt(i + 1) >= 0xdc00 && value.charCodeAt(i + 1) <= 0xdfff) {
+        && value.charCodeAt(i + 1) >= 0xdc00 && value.charCodeAt(i + 1) <= 0xdfff) {
       count += 4
       i++
     } else count += 3
@@ -25,256 +28,211 @@ function utf8Length(value) {
   return count
 }
 
-function Client(options) {
-  this.options = options
-  this.pending = Object.create(null)
-  this.sequence = 0
-  this.buffer = ""
-  this.frameDeadline = 0
-  this.snapshot = null
-  this.initialSnapshotDeadline = 0
-  this.deadline = 0
-  this.connected = false
-  this.negotiated = false
-  this.ready = false
-  this.info = null
-  this.connectionId = 0
-}
-Client.prototype.now = function() { return this.options.now ? this.options.now() : Date.now() }
-Client.prototype.scheduleDeadline = function(force) {
-  var next = 0
-  function include(value) { if (value && (!next || value < next)) next = value }
-  include(this.frameDeadline)
-  include(this.initialSnapshotDeadline)
-  if (this.snapshot) include(this.snapshot.deadline)
-  for (var id in this.pending) include(this.pending[id].deadline)
-  if (next !== this.deadline || force) {
+class Client {
+  constructor(options) {
+    this.options = options
+    this.sequence = this.deadline = this.connectionId = 0
+    this.clearState()
+  }
+  clearState() {
+    this.pending = Object.create(null)
+    this.pendingCount = this.frameDeadline = this.initialSnapshotDeadline = 0
+    this.buffer = ""
+    this.snapshot = this.info = null
+    this.connected = this.negotiated = this.ready = false
+  }
+  now() { return this.options.now ? this.options.now() : Date.now() }
+  hasCapacity() { return this.connected && this.ready && this.pendingCount < MAX_PENDING }
+  reject(cb, code, msg) {
+    this.callback(cb, null, failure(code, msg, false))
+    return ""
+  }
+  scheduleDeadline(force) {
+    let next = this.frameDeadline
+    const min = d => { if (d && (!next || d < next)) next = d }
+    min(this.initialSnapshotDeadline)
+    if (this.snapshot) min(this.snapshot.deadline)
+    if (this.pendingCount > 0) for (const id in this.pending) min(this.pending[id].deadline)
+    if (next === this.deadline && !force) return
     this.deadline = next
     if (this.options.deadline) this.options.deadline(next)
   }
-}
-Client.prototype.callback = function(callback, result, error) {
-  if (!callback) return
-  try { callback(result, error) } catch (_error) {
-    if (this.options.callbackError) this.options.callbackError()
+  callback(cb, result, error) {
+    if (!cb) return
+    try { cb(result, error) }
+    catch (_e) { if (this.options.callbackError) this.options.callbackError() }
   }
-}
-Client.prototype.reset = function(error) {
-  var pending = this.pending
-  this.pending = Object.create(null)
-  this.buffer = ""
-  this.frameDeadline = 0
-  this.snapshot = null
-  this.initialSnapshotDeadline = 0
-  this.connected = false
-  this.negotiated = false
-  this.ready = false
-  this.info = null
-  this.connectionId++
-  if (this.options.ready) this.options.ready(false, null)
-  for (var id in pending) {
-    var entry = pending[id]
-    this.callback(entry.callback, null, failure(error.code, error.message, entry.mutating))
+  reset(error) {
+    const pending = this.pending
+    this.clearState()
+    this.connectionId++
+    if (this.options.ready) this.options.ready(false, null)
+    for (const id in pending)
+      this.callback(pending[id].callback, null, failure(error.code, error.message, pending[id].mutating))
+    this.scheduleDeadline()
   }
-  this.scheduleDeadline()
-}
-Client.prototype.fault = function(message) {
-  this.reset(failure("protocol_error", message, false))
-  if (this.options.fault) this.options.fault(message)
-}
-Client.prototype.open = function() {
-  this.reset(failure("disconnected", "Audio service connection replaced", false))
-  this.connected = true
-  var client = this
-  var connectionId = this.connectionId
-  this.request("hello", {}, function(result, error) {
-    if (client.connectionId !== connectionId || !client.connected) return
-    if (error) { client.fault(error.message); return }
-    if (!object(result) || result.name !== "omarchy-audio-service"
-        || result.protocolVersion !== VERSION || result.transport !== "jsonl-ascii"
-        || result.maxFrameBytes !== MAX_FRAME || result.maxSnapshotBytes !== MAX_SNAPSHOT
-        || typeof result.epoch !== "string" || result.epoch.length === 0
-        || !Array.isArray(result.capabilities)
-        || result.capabilities.indexOf("state.subscribe") === -1) {
-      client.fault("Audio service protocol mismatch")
-      return
-    }
-    if (client.options.expectedBuildId && result.buildId !== client.options.expectedBuildId) {
-      client.fault("Audio UI and backend releases do not match; finish updating the plugin")
-      return
-    }
-    client.initialSnapshotDeadline = client.now() + 10000
-    client.negotiated = true
-    client.info = result
-    client.request("state.subscribe", {}, function(_result, subscribeError) {
-      if (client.connectionId !== connectionId || !client.connected) return
-      if (subscribeError) client.fault(subscribeError.message)
+  fault(msg) {
+    this.reset(failure("protocol_error", msg, false))
+    if (this.options.fault) this.options.fault(msg)
+    return ""
+  }
+  open() {
+    this.reset(failure("disconnected", "Audio service connection replaced", false))
+    this.connected = true
+    const cid = this.connectionId
+    this.request("hello", {}, (r, err) => {
+      if (this.connectionId !== cid || !this.connected) return
+      if (err) return this.fault(err.message)
+      if (!isObject(r) || r.name !== "omarchy-audio-service" || r.protocolVersion !== VERSION
+          || r.transport !== "jsonl-ascii" || r.maxFrameBytes !== MAX_FRAME || r.maxSnapshotBytes !== MAX_SNAPSHOT
+          || typeof r.epoch !== "string" || !r.epoch.length
+          || !Array.isArray(r.capabilities) || !r.capabilities.includes("state.subscribe"))
+        return this.fault("Audio service protocol mismatch")
+      if (this.options.expectedBuildId && r.buildId !== this.options.expectedBuildId)
+        return this.fault("Audio UI and backend releases do not match; finish updating the plugin")
+      this.initialSnapshotDeadline = this.now() + 10000
+      this.negotiated = true
+      this.info = r
+      this.request("state.subscribe", {}, (_r, subErr) => {
+        if (this.connectionId === cid && this.connected && subErr) this.fault(subErr.message)
+      }, { mutating: false, timeout: 5000 })
     }, { mutating: false, timeout: 5000 })
-  }, { mutating: false, timeout: 5000 })
-}
-Client.prototype.hasCapacity = function() {
-  return this.connected && this.ready && Object.keys(this.pending).length < MAX_PENDING
-}
-Client.prototype.request = function(method, params, callback, settings) {
-  settings = settings || {}
-  if (!this.connected || (!this.ready && ["hello", "health", "state.subscribe"].indexOf(method) === -1)) {
-    this.callback(callback, null, failure("not_ready", "Audio service is unavailable", false))
-    return ""
   }
-  if (Object.keys(this.pending).length >= MAX_PENDING) {
-    this.callback(callback, null, failure("busy", "Audio service request queue is full", false))
-    return ""
+  request(method, params, cb, settings) {
+    settings = settings || {}
+    const ctrl = isControl(method)
+    if (!this.connected || (!this.ready && !ctrl)) return this.reject(cb, "not_ready", "Audio service is unavailable")
+    if (this.pendingCount >= MAX_PENDING) return this.reject(cb, "busy", "Audio service request queue is full")
+    if (typeof method !== "string" || !RE_METHOD.test(method) || !isObject(params))
+      return this.reject(cb, "invalid_params", "Invalid audio command")
+    const id = "qml-" + (++this.sequence)
+    let frame = ""
+    try { frame = JSON.stringify({ version: VERSION, id, method, params }) + "\n" }
+    catch (_e) { return this.reject(cb, "invalid_params", "Could not encode audio command") }
+    if (utf8Length(frame) > MAX_FRAME) return this.reject(cb, "too_large", "Audio command is too large")
+    this.pending[id] = {
+      callback: cb, mutating: settings.mutating !== false && !ctrl, method,
+      deadline: this.now() + Math.max(100, Math.min(120000, settings.timeout || 120000))
+    }
+    this.pendingCount++
+    this.scheduleDeadline()
+    try { this.options.write(frame) }
+    catch (_we) { return this.fault("Could not send audio command") }
+    return id
   }
-  if (typeof method !== "string" || !/^[a-z._]{1,128}$/.test(method) || !object(params)) {
-    this.callback(callback, null, failure("invalid_params", "Invalid audio command", false))
-    return ""
-  }
-  var id = "qml-" + (++this.sequence)
-  var frame = ""
-  try { frame = JSON.stringify({ version: VERSION, id: id, method: method, params: params }) + "\n" }
-  catch (_error) {
-    this.callback(callback, null, failure("invalid_params", "Could not encode audio command", false))
-    return ""
-  }
-  if (utf8Length(frame) > MAX_FRAME) {
-    this.callback(callback, null, failure("too_large", "Audio command is too large", false))
-    return ""
-  }
-  var mutating = settings.mutating !== false && ["hello", "health", "state.subscribe"].indexOf(method) === -1
-  this.pending[id] = { callback: callback, mutating: mutating, method: method,
-    deadline: this.now() + Math.max(100, Math.min(120000, settings.timeout || 120000)) }
-  this.scheduleDeadline()
-  try { this.options.write(frame) } catch (_writeError) {
-    this.fault("Could not send audio command")
-    return ""
-  }
-  return id
-}
-Client.prototype.feed = function(chunk) {
-  try {
+  feed(chunk) {
     if (!this.connected) return
     chunk = String(chunk)
-    // The service promises ASCII JSON. Reject before any concatenation or parsing.
-    if (/[^\x00-\x7f]/.test(chunk)) { this.fault("Invalid audio service encoding"); return }
-    var start = 0
-    while (start < chunk.length) {
-      var end = chunk.indexOf("\n", start)
-      var stop = end === -1 ? chunk.length : end
-      if (this.buffer.length + stop - start + 1 > MAX_FRAME) {
-        this.fault("Audio service frame is too large")
-        return
+    const len = chunk.length
+    if (!len) return
+    if (RE_NON_ASCII.test(chunk)) return this.fault("Invalid audio service encoding")
+    const hadPartial = this.buffer.length > 0
+    let dirty = false
+    try {
+      let start = 0
+      while (start < len) {
+        const end = chunk.indexOf("\n", start)
+        const stop = end === -1 ? len : end
+        if (this.buffer.length + stop - start + 1 > MAX_FRAME) return this.fault("Audio service frame is too large")
+        if (end === -1) {
+          if (!this.buffer.length) {
+            this.frameDeadline = this.now() + 5000
+            dirty = true
+          }
+          this.buffer += start === 0 ? chunk : chunk.substring(start)
+          return
+        }
+        const line = !this.buffer.length
+          ? (start === 0 && stop === len ? chunk : chunk.substring(start, stop))
+          : this.buffer + chunk.substring(start, stop)
+        if (this.buffer.length) {
+          this.buffer = ""
+          this.frameDeadline = 0
+        }
+        this.line(line)
+        dirty = true
+        if (!this.connected) return
+        start = end + 1
       }
-      if (this.buffer === "") this.frameDeadline = this.now() + 5000
-      this.buffer += chunk.substring(start, stop)
-      if (end === -1) return
-      var line = this.buffer
-      this.buffer = ""
-      this.frameDeadline = 0
-      this.line(line)
-      if (!this.connected) return
-      start = end + 1
+    } finally {
+      if (dirty || !hadPartial) this.scheduleDeadline()
     }
-  } finally { this.scheduleDeadline() }
-}
-Client.prototype.line = function(line) {
-  var message
-  try { message = JSON.parse(line) } catch (_error) { this.fault("Malformed audio service response"); return }
-  if (!object(message) || message.version !== VERSION) { this.fault("Audio service protocol mismatch"); return }
-  if (own(message, "event")) {
-    if (!this.negotiated || own(message, "id") || own(message, "result") || own(message, "error")
-        || typeof message.event !== "string" || !object(message.data)) {
-      this.fault("Invalid audio service event")
-      return
-    }
-    this.event(message.event, message.data)
-    return
   }
-  if (typeof message.id !== "string" || own(message, "result") === own(message, "error")
-      || (own(message, "error") && (!object(message.error)
-        || typeof message.error.code !== "string" || typeof message.error.message !== "string"
-        || typeof message.error.outcome !== "string"))) {
-    this.fault("Invalid audio service reply")
-    return
+  line(line) {
+    let msg
+    try { msg = JSON.parse(line) } catch (_e) { return this.fault("Malformed audio service response") }
+    if (!isObject(msg) || msg.version !== VERSION) return this.fault("Audio service protocol mismatch")
+    if (own(msg, "event")) {
+      if (!this.negotiated || own(msg, "id") || own(msg, "result") || own(msg, "error")
+          || typeof msg.event !== "string" || !isObject(msg.data))
+        return this.fault("Invalid audio service event")
+      return this.event(msg.event, msg.data)
+    }
+    if (typeof msg.id !== "string" || own(msg, "result") === own(msg, "error")
+        || (own(msg, "error") && (!isObject(msg.error) || typeof msg.error.code !== "string"
+          || typeof msg.error.message !== "string" || typeof msg.error.outcome !== "string")))
+      return this.fault("Invalid audio service reply")
+    if (!own(this.pending, msg.id)) return
+    const entry = this.pending[msg.id]
+    delete this.pending[msg.id]
+    this.pendingCount--
+    this.callback(entry.callback, own(msg, "result") ? msg.result : null, msg.error || null)
+    if (this.connected && this.ready && this.options.capacity) this.callback(this.options.capacity)
   }
-  if (!own(this.pending, message.id)) return // A late/duplicate reply never resolves another request.
-  var entry = this.pending[message.id]
-  delete this.pending[message.id]
-  this.callback(entry.callback, own(message, "result") ? message.result : null, message.error || null)
-  if (this.connected && this.ready && this.options.capacity) this.callback(this.options.capacity)
-}
-Client.prototype.event = function(name, data) {
-  if (name === "snapshot.begin") {
-    if (this.snapshot || !integer(data.bytes) || data.bytes < 2 || data.bytes > MAX_SNAPSHOT
-        || !integer(data.parts) || data.parts < 1 || data.parts > 256) {
-      this.fault("Invalid audio state snapshot")
-      return
-    }
-    this.snapshot = { bytes: data.bytes, parts: data.parts, next: 0, chunks: [], size: 0,
-      deadline: this.now() + 10000 }
-  } else if (name === "snapshot.part") {
-    var snapshot = this.snapshot
-    if (!snapshot || data.index !== snapshot.next || snapshot.next >= snapshot.parts
-        || typeof data.text !== "string" || /[^\x00-\x7f]/.test(data.text)
-        || snapshot.size + data.text.length > snapshot.bytes) {
-      this.fault("Incomplete audio state snapshot")
-      return
-    }
-    snapshot.chunks.push(data.text)
-    snapshot.size += data.text.length
-    snapshot.next++
-  } else if (name === "snapshot.end") {
-    var complete = this.snapshot
-    this.snapshot = null
-    if (!complete || complete.next !== complete.parts || complete.size !== complete.bytes) {
-      this.fault("Incomplete audio state snapshot")
-      return
-    }
-    var state
-    try { state = JSON.parse(complete.chunks.join("")) } catch (_error) {
-      this.fault("Malformed audio state snapshot")
-      return
-    }
-    if (!object(state) || state.epoch !== this.info.epoch || typeof state.revision !== "string") {
-      this.fault("Stale audio service snapshot")
-      return
-    }
-    var connectionId = this.connectionId
-    if (this.options.state) this.options.state(state)
-    if (this.connectionId !== connectionId || !this.connected) return
-    this.initialSnapshotDeadline = 0
-    var wasReady = this.ready
-    this.ready = true
-    if (!wasReady && this.options.ready) this.options.ready(true, this.info)
-  } else { this.fault("Unsupported audio service event") }
-}
-Client.prototype.tick = function() {
-  var now = this.now()
-  if ((this.initialSnapshotDeadline && now >= this.initialSnapshotDeadline)
-      || (this.frameDeadline && now >= this.frameDeadline)
-      || (this.snapshot && now >= this.snapshot.deadline)) {
-    this.fault("Audio service snapshot timed out")
-    return
+  event(name, data) {
+    if (name === "snapshot.begin") {
+      if (this.snapshot || !isInteger(data.bytes) || data.bytes < 2 || data.bytes > MAX_SNAPSHOT
+          || !isInteger(data.parts) || data.parts < 1 || data.parts > 256)
+        return this.fault("Invalid audio state snapshot")
+      this.snapshot = { bytes: data.bytes, parts: data.parts, next: 0, chunks: [], size: 0, deadline: this.now() + 10000 }
+    } else if (name === "snapshot.part") {
+      const s = this.snapshot
+      if (!s || data.index !== s.next || s.next >= s.parts || typeof data.text !== "string"
+          || RE_NON_ASCII.test(data.text) || s.size + data.text.length > s.bytes)
+        return this.fault("Incomplete audio state snapshot")
+      s.chunks.push(data.text)
+      s.size += data.text.length
+      s.next++
+    } else if (name === "snapshot.end") {
+      const c = this.snapshot
+      this.snapshot = null
+      if (!c || c.next !== c.parts || c.size !== c.bytes) return this.fault("Incomplete audio state snapshot")
+      let state
+      try { state = JSON.parse(c.chunks.join("")) } catch (_e) { return this.fault("Malformed audio state snapshot") }
+      if (!isObject(state) || state.epoch !== this.info.epoch || typeof state.revision !== "string")
+        return this.fault("Stale audio service snapshot")
+      const cid = this.connectionId
+      if (this.options.state) this.options.state(state)
+      if (this.connectionId !== cid || !this.connected) return
+      this.initialSnapshotDeadline = 0
+      const wasReady = this.ready
+      this.ready = true
+      if (!wasReady && this.options.ready) this.options.ready(true, this.info)
+    } else this.fault("Unsupported audio service event")
   }
-  var expired = []
-  for (var id in this.pending) {
-    if (now >= this.pending[id].deadline) { expired.push(this.pending[id]); delete this.pending[id] }
-  }
-  if (expired.length) {
-    // Mark disconnected before notifying expired callbacks so callback cleanup
-    // (e.g. flushing coalesced slider tails) cannot write to a hung backend.
-    this.connected = false
-    this.negotiated = false
-    this.ready = false
+  tick() {
+    const now = this.now()
+    if ((this.initialSnapshotDeadline && now >= this.initialSnapshotDeadline)
+        || (this.frameDeadline && now >= this.frameDeadline)
+        || (this.snapshot && now >= this.snapshot.deadline))
+      return this.fault("Audio service snapshot timed out")
+    const expired = []
+    for (const id in this.pending) {
+      if (now < this.pending[id].deadline) continue
+      expired.push(this.pending[id])
+      delete this.pending[id]
+      this.pendingCount--
+    }
+    if (!expired.length) return this.scheduleDeadline(true)
+    this.connected = this.negotiated = this.ready = false
     this.info = null
     this.connectionId++
     if (this.options.ready) this.options.ready(false, null)
-    for (var i = 0; i < expired.length; i++) {
-      var entry = expired[i]
-      this.callback(entry.callback, null, failure("timeout", "Audio command timed out; refreshing state", entry.mutating))
-    }
+    for (const item of expired)
+      this.callback(item.callback, null, failure("timeout", "Audio command timed out; refreshing state", item.mutating))
     this.fault("Audio command timed out; refreshing state")
+    this.scheduleDeadline(true)
   }
-  // QML can fire slightly early; rearm even when the nearest deadline is unchanged.
-  this.scheduleDeadline(true)
 }
-if (typeof module !== "undefined") module.exports = { Client: Client, utf8Length: utf8Length, MAX_FRAME: MAX_FRAME }
+
+if (typeof module !== "undefined") module.exports = { Client, utf8Length, MAX_FRAME }

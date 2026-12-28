@@ -5,151 +5,48 @@
 # omarchy:args=[set-default <output|input> <node-name> | set-profile <bluetooth-address> <profile>]
 
 set -euo pipefail
-
-script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-source "$script_dir/.audio-common"
+export LC_ALL=C
+source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/.audio-common"
 preferences_file=${OMARCHY_AUDIO_PREFERENCES_FILE:-${XDG_CONFIG_HOME:-${HOME:?}/.config}/omarchy/audio-preferences.json}
 action=${1:-show}
-maximum_store_bytes=1048576
-active_temp_file=""
-trap '[[ -n ${active_temp_file:-} ]] && rm -f -- "$active_temp_file"' EXIT
-
-[[ $preferences_file == /* ]] || {
-  echo "Audio preferences path must be absolute" >&2
-  exit 1
-}
+default_json='{"version":1,"defaults":{"output":"","input":""},"bluetoothProfiles":{}}'
 
 usage() {
-  echo "Usage: audio-preferences [show | set-default <output|input> <node-name> | set-profile <bluetooth-address> <profile>]" >&2
+  echo "Usage: audio-preferences [show | set-default <output|input> <node-name>" \
+    "| set-profile <bluetooth-address> <profile>]" >&2
   exit 1
 }
 
-default_preferences() {
-  printf '%s\n' '{"version":1,"defaults":{"output":"","input":""},"bluetoothProfiles":{}}'
-}
+normalize_jq='
+  obj(.defaults) as $d | obj(.bluetoothProfiles) as $p
+  | . + {
+      version: 1,
+      defaults: { output: (($d.output // "") | id_or_empty(160)), input: (($d.input // "") | id_or_empty(160)) },
+      bluetoothProfiles: ([$p | to_entries[:512][]?
+        | (.key | ascii_downcase) as $raw | (.value | id_or_empty(160)) as $v
+        | select(($raw | test("\\A([0-9a-f]{12}|([0-9a-f]{2}[:_-]){5}[0-9a-f]{2})\\z")) and $v != "")
+        | {key: ($raw | gsub("[:_-]"; "")), value: $v}] | dedup(.key; 128) | from_entries)
+    }
+'
 
-read_preferences() {
-  if [[ -L $preferences_file || (-e $preferences_file && ! -f $preferences_file) ]]; then
-    echo "Audio preferences are not stored in a regular file" >&2
-    return 1
-  elif [[ ! -s $preferences_file ]]; then
-    default_preferences
-  elif (( $(stat -c %s -- "$preferences_file" 2>/dev/null || printf '%s' "$((maximum_store_bytes + 1))") > maximum_store_bytes )); then
-    echo "Audio preferences are too large; refusing to overwrite them" >&2
-    return 1
-  elif jq -se 'length == 1 and (.[0] | type) == "object"
-      and ((.[0] | has("version") | not)
-        or (.[0].version == 1 and (.[0].version | tojson == "1")))' \
-      -- "$preferences_file" >/dev/null 2>&1; then
-    jq -cs '
-      def identifier($maximum):
-        if type == "string" and length > 0 and length <= $maximum
-            and (test("[\u0000-\u001f\u007f-\u009f\u200e\u200f\u2028-\u202e\u2066-\u2069]") | not)
-          then . else "" end;
-      .[0]
-      | (if (.defaults | type) == "object" then .defaults else {} end) as $defaults
-      | (if (.bluetoothProfiles | type) == "object" then .bluetoothProfiles else {} end) as $profiles
-      | . + {
-          version: 1,
-          defaults: {
-            output: (($defaults.output // "") | identifier(160)),
-            input: (($defaults.input // "") | identifier(160))
-          },
-          bluetoothProfiles: (
-            reduce ([$profiles | to_entries[:512][]?
-              | (.key | ascii_downcase | gsub("[^0-9a-f]"; "")) as $address
-              | (.value | identifier(160)) as $profile
-              | select(($address | test("\\A[0-9a-f]{12}\\z")) and $profile != "")
-              | {key: $address, value: $profile}][]) as $entry
-              ([]; if any(.[]; .key == $entry.key) then . else . + [$entry] end)
-            | .[-128:] | from_entries
-          )
-        }
-    ' -- "$preferences_file"
-  elif jq -se 'length == 1 and (.[0] | type) == "object"' \
-      -- "$preferences_file" >/dev/null 2>&1; then
-    echo "Audio preferences use an unsupported schema version; refusing to overwrite them" >&2
-    return 1
-  else
-    echo "Audio preferences contain invalid JSON; refusing to overwrite them" >&2
-    return 1
-  fi
-}
-
-validate_identifier() {
-  local value=$1 maximum=$2
-  jq -ner --arg value "$value" --argjson maximum "$maximum" '
-    $value
-    | select(length > 0 and length <= $maximum)
-    | select(test("[\u0000-\u001f\u007f-\u009f\u200e\u200f\u2028-\u202e\u2066-\u2069]") | not)
-  '
-}
-
-write_preferences() {
-  local filter=$1
-  shift
-
-  local preferences_dir resolved_dir target_file lock_file
-  preferences_dir=$(dirname -- "$preferences_file")
-  mkdir -p -- "$preferences_dir"
-  resolved_dir=$(readlink -f -- "$preferences_dir") || {
-    echo "The audio preferences directory is not safe" >&2
-    return 1
-  }
-  target_file="$resolved_dir/$(basename -- "$preferences_file")"
-  lock_file="${target_file}.lock"
-  audio_open_lock_path "$lock_file" 9 \
-    "Audio preferences are busy; try again" || return 1
-  preferences_file=$target_file
-
-  active_temp_file=$(mktemp -- "$resolved_dir/.audio-preferences.XXXXXX")
-  if ! read_preferences | jq -c "$@" "$filter" >"$active_temp_file"; then
-    rm -f -- "$active_temp_file"
-    active_temp_file=""
-    return 1
-  fi
-  if (( $(stat -c %s -- "$active_temp_file" 2>/dev/null || printf '%s' "$((maximum_store_bytes + 1))") > maximum_store_bytes )); then
-    echo "Audio preferences exceed the maximum size; refusing to write them" >&2
-    rm -f -- "$active_temp_file"
-    active_temp_file=""
-    return 1
-  fi
-  if [[ -L $target_file || (-e $target_file && ! -f $target_file) ]]; then
-    echo "Audio preferences are not stored in a regular file" >&2
-    rm -f -- "$active_temp_file"
-    active_temp_file=""
-    return 1
-  fi
-  chmod 600 -- "$active_temp_file"
-  mv -f -- "$active_temp_file" "$target_file"
-  active_temp_file=""
-}
-
+store=("Audio preferences" "$preferences_file" "$default_json" "$normalize_jq")
 case "$action" in
   show)
-    (( $# == 0 || $# == 1 )) || usage
-    read_preferences
+    (( $# <= 1 )) || usage
+    audio_json_show "${store[@]}"
     ;;
   set-default)
-    (( $# == 3 )) || usage
-    direction=$2
-    node_name=$(validate_identifier "$3" 160) || usage
-    [[ $direction == output || $direction == input ]] || usage
-    [[ -n $node_name ]] || usage
-    write_preferences \
-      '.version = 1 | .defaults[$direction] = $node' \
-      --arg direction "$direction" --arg node "$node_name"
+    (( $# == 3 )) && [[ $2 == output || $2 == input ]] && audio_validate_identifier "$3" 160 || usage
+    audio_json_write "${store[@]}" '.defaults[$direction] = $node' --arg direction "$2" --arg node "$3"
     ;;
   set-profile)
     (( $# == 3 )) || usage
     raw_address=${2,,}
-    [[ $raw_address =~ ^([0-9a-f]{12}|([0-9a-f]{2}[:_-]){5}[0-9a-f]{2})$ ]] || usage
-    address=${raw_address//[:_-]/}
-    profile=$(validate_identifier "$3" 160) || usage
-    [[ $address =~ ^[0-9a-f]{12}$ && -n $profile ]] || usage
-    write_preferences \
-      '.version = 1 | .bluetoothProfiles = ((.bluetoothProfiles | del(.[$address])) + {($address): $profile} | to_entries | .[-128:] | from_entries)' \
-      --arg address "$address" --arg profile "$profile"
+    [[ $raw_address =~ ^([0-9a-f]{12}|([0-9a-f]{2}[:_-]){5}[0-9a-f]{2})$ ]] &&
+      audio_validate_identifier "$3" 160 || usage
+    audio_json_write "${store[@]}" \
+      '.bluetoothProfiles |= (del(.[$address]) + {($address): $profile} | to_entries | .[-128:] | from_entries)' \
+      --arg address "${raw_address//[:_-]/}" --arg profile "$3"
     ;;
   *) usage ;;
 esac

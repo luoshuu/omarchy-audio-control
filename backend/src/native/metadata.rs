@@ -1,10 +1,7 @@
 //! Checked metadata writes on the existing PipeWire thread.
-use super::{
-    Completion, Graph, Handle, Identity, Message, MetadataValue, Proxies, validate_identity,
-};
-use crate::protocol::{Failure, Result};
-use std::time::Duration;
-use tokio::sync::oneshot;
+use super::{Graph, Handle, Identity, MetadataValue, Proxies, validate_identity};
+use crate::protocol::{ResExt, Result, fail, unknown};
+use std::io::Write;
 
 #[derive(Clone)]
 pub struct Change {
@@ -28,11 +25,6 @@ pub struct Batch {
     pub checks: Vec<Change>,
 }
 
-pub(super) struct Command {
-    pub batch: Batch,
-    pub completion: Completion,
-}
-
 pub fn value<'a>(graph: &'a Graph, store: &str, key: &str) -> Option<&'a MetadataValue> {
     subject_value(graph, store, 0, key)
 }
@@ -43,7 +35,18 @@ pub fn subject_value<'a>(
     subject: u32,
     key: &str,
 ) -> Option<&'a MetadataValue> {
-    graph.metadata.get(store)?.get(&format!("{subject}:{key}"))
+    let map = graph.metadata.get(store)?;
+    if key.len() <= 256 {
+        let mut buf = [0u8; 272];
+        let mut cur = std::io::Cursor::new(&mut buf[..]);
+        if write!(cur, "{subject}:{key}").is_ok() {
+            let n = cur.position() as usize;
+            if let Ok(k) = std::str::from_utf8(&buf[..n]) {
+                return map.get(k);
+            }
+        }
+    }
+    map.get(&format!("{subject}:{key}"))
 }
 
 impl Batch {
@@ -57,26 +60,24 @@ impl Batch {
                 .chain(&self.checks)
                 .any(|c| graph.metadata_ids.get(c.store) != Some(&c.id))
         {
-            return Err(Failure::new(
+            return fail(
                 "stale_graph",
                 "Audio settings changed; refresh before retrying",
-            ));
+            );
         }
-        for identity in &self.nodes {
-            // A stream can close while its operation is queued. Never write
-            // metadata for a vanished subject or an ID reused by another node.
-            if graph.nodes.contains_key(&identity.id)
+        for id in &self.nodes {
+            if graph.nodes.contains_key(&id.id)
                 || !self
                     .changes
                     .iter()
-                    .any(|c| c.subject == identity.id && c.subject != 0)
+                    .any(|c| c.subject == id.id && c.subject != 0)
             {
-                validate_identity(graph, identity)?;
+                validate_identity(graph, id)?;
             }
         }
-        for identity in &self.target_nodes {
-            if !allow_vanished_targets || graph.nodes.contains_key(&identity.id) {
-                validate_identity(graph, identity)?;
+        for id in &self.target_nodes {
+            if !allow_vanished_targets || graph.nodes.contains_key(&id.id) {
+                validate_identity(graph, id)?;
             }
         }
         Ok(())
@@ -86,41 +87,38 @@ impl Batch {
         self.validate_inner(graph, false)
     }
 
-    fn active(change: &Change, graph: &Graph) -> bool {
-        change.subject == 0 || graph.nodes.contains_key(&change.subject)
+    fn active(c: &Change, graph: &Graph) -> bool {
+        c.subject == 0 || graph.nodes.contains_key(&c.subject)
     }
 
     pub(super) fn apply(&self, graph: &Graph, proxies: &Proxies) -> Result<()> {
         self.validate(graph)?;
-        // Check every precondition before starting the batch. A companion's
-        // newer value must not be overwritten by an operation waiting in the queue.
-        for change in self
+        for c in self
             .changes
             .iter()
             .chain(&self.checks)
             .filter(|c| Self::active(c, graph))
         {
-            if subject_value(graph, change.store, change.subject, &change.key)
-                != change.before.as_ref()
-            {
-                return Err(Failure::new(
+            if subject_value(graph, c.store, c.subject, &c.key) != c.before.as_ref() {
+                return fail(
                     "conflict",
                     "Audio setting changed before the operation started",
-                ));
+                );
             }
-            if !proxies.metadata.contains_key(&change.id) {
-                return Err(Failure::new("stale_graph", "Audio settings disappeared"));
+            if !proxies.metadata.contains_key(&c.id) {
+                return fail("stale_graph", "Audio settings disappeared");
             }
         }
-        for change in self.changes.iter().filter(|c| Self::active(c, graph)) {
-            if change.before == change.after {
-                continue;
-            }
-            proxies.metadata[&change.id].metadata.set_property(
-                change.subject,
-                &change.key,
-                change.after.as_ref().map(|v| v.type_.as_str()),
-                change.after.as_ref().map(|v| v.value.as_str()),
+        for c in self
+            .changes
+            .iter()
+            .filter(|c| Self::active(c, graph) && c.before != c.after)
+        {
+            proxies.metadata[&c.id].0.set_property(
+                c.subject,
+                &c.key,
+                c.after.as_ref().map(|v| v.type_.as_str()),
+                c.after.as_ref().map(|v| v.value.as_str()),
             );
         }
         Ok(())
@@ -137,75 +135,42 @@ impl Batch {
 
     pub fn rollback(&self, graph: &Graph) -> Result<Self> {
         self.validate_inner(graph, true)?;
-        let mut rollback = self.clone();
-        for check in &mut rollback.checks {
-            check.before = subject_value(graph, check.store, check.subject, &check.key).cloned();
-            check.after = check.before.clone();
+        let mut rb = self.clone();
+        for c in &mut rb.checks {
+            c.before = subject_value(graph, c.store, c.subject, &c.key).cloned();
+            c.after = c.before.clone();
         }
-        rollback.changes.retain(|c| Self::active(c, graph));
-        rollback.nodes.retain(|n| graph.nodes.contains_key(&n.id));
-        rollback.target_nodes.clear();
-        for change in &mut rollback.changes {
-            let current = subject_value(graph, change.store, change.subject, &change.key).cloned();
-            if current != change.before && current != change.after {
-                return Err(Failure::unknown(
-                    "Another client changed the audio setting; rollback was skipped",
-                ));
+        rb.changes.retain(|c| Self::active(c, graph));
+        rb.nodes.retain(|n| graph.nodes.contains_key(&n.id));
+        rb.target_nodes.clear();
+        for c in &mut rb.changes {
+            let current = subject_value(graph, c.store, c.subject, &c.key).cloned();
+            if current != c.before && current != c.after {
+                return unknown("Another client changed the audio setting; rollback was skipped");
             }
-            change.after = change.before.take();
-            change.before = current;
+            c.after = c.before.take();
+            c.before = current;
         }
-        Ok(rollback)
+        Ok(rb)
     }
 }
 
 impl Handle {
     pub async fn metadata(&self, batch: Batch) -> Result<()> {
         batch.validate(&self.snapshot())?;
-        let permit = self
-            .inner
-            .permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Failure::new("busy", "Native command queue is full"))?;
-        let sender = self
-            .inner
-            .sender
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .ok_or_else(|| Failure::new("disconnected", "PipeWire is unavailable"))?;
-        let (reply, receive) = oneshot::channel();
-        let mut state = self.subscribe();
-        sender
-            .send(Message::Metadata(Command {
-                batch: batch.clone(),
-                completion: Completion {
-                    reply,
-                    _permit: permit,
-                },
-            }))
-            .map_err(|_| Failure::new("disconnected", "PipeWire is unavailable"))?;
-        drop(sender);
-        tokio::time::timeout(Duration::from_secs(3), async {
-            receive.await.map_err(|_| {
-                Failure::unknown("PipeWire disconnected during the setting change")
-            })??;
-            loop {
-                let graph = state.borrow_and_update().clone();
-                batch.validate(&graph).map_err(|_| {
-                    Failure::unknown("Audio settings disappeared during the change")
-                })?;
-                if batch.confirmed(&graph) {
-                    return Ok(());
-                }
-                state.changed().await.map_err(|_| {
-                    Failure::unknown("PipeWire disconnected during the setting change")
-                })?;
-            }
-        })
+        let expected = batch.clone();
+        self.send_and_wait(
+            move |graph, proxies| batch.apply(graph, proxies),
+            "PipeWire disconnected during the setting change",
+            "Audio setting change was not confirmed",
+            move |graph| {
+                expected
+                    .validate(graph)
+                    .map_unknown("Audio settings disappeared during the change")?;
+                Ok(expected.confirmed(graph))
+            },
+        )
         .await
-        .map_err(|_| Failure::unknown("Audio setting change was not confirmed"))?
     }
 }
 

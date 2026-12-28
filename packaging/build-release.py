@@ -104,7 +104,8 @@ def _check_no_symlinks(root):
                     raise ValueError(f'Release contains a symlink: {path}')
 
 
-def verify(root):
+def verify_files(root):
+    """Validate the entire on-disk bundle without executing a possibly foreign binary."""
     _check_no_symlinks(root)
     binary = root / 'bin/omarchy-audio-service'
     if binary.is_symlink() or not binary.is_file():
@@ -115,16 +116,11 @@ def verify(root):
     if len(raw_binary) < 20 or raw_binary[:6] != b'\x7fELF\x02\x01':
         raise ValueError('Backend is not a 64-bit little-endian Linux ELF executable')
     metadata = json.loads((root / 'backend-release.json').read_text())
-    if hashlib.sha256(raw_binary).hexdigest() != metadata['sha256']:
+    if not isinstance(metadata, dict) or hashlib.sha256(raw_binary).hexdigest() != metadata.get('sha256'):
         raise ValueError('Backend checksum does not match the release metadata')
-    info = inspect(binary)
-    if info['buildId'] != source_id(root) or metadata['buildId'] != info['buildId']:
+    build_id = source_id(root)
+    if metadata.get('buildId') != build_id:
         raise ValueError('Backend does not match the plugin sources; rebuild the release')
-    if info['target'] not in ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu') or metadata['target'] != info['target']:
-        raise ValueError('This release requires a native x86_64 or aarch64 Linux backend')
-    if any(metadata.get(key) != info.get(key) for key in ('version', 'protocolVersion')):
-        raise ValueError('Backend version metadata does not match the executable')
-    build_id = info['buildId']
     if json.loads((root/'manifest.json').read_text()) != release_manifest(root, build_id):
         raise ValueError('Manifest does not point to the matching generated QML release')
     expected = {f'{build_id}/{name}': content for name, content in runtime_files(root, build_id).items()}
@@ -133,6 +129,30 @@ def verify(root):
     if actual != expected:
         raise ValueError('Generated QML release differs from its sources; rebuild the release')
     return metadata
+
+
+def verify(root):
+    metadata = verify_files(root)
+    info = inspect(root/'bin/omarchy-audio-service')
+    if metadata['buildId'] != info['buildId']:
+        raise ValueError('Backend does not match the plugin sources; rebuild the release')
+    if info['target'] not in ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu') or metadata['target'] != info['target']:
+        raise ValueError('This release requires a native x86_64 or aarch64 Linux backend')
+    if any(metadata.get(key) != info.get(key) for key in ('version', 'protocolVersion')):
+        raise ValueError('Backend version metadata does not match the executable')
+    return metadata
+
+
+def linked_update_ready(link, loaded_service):
+    # Omarchy watches real plugin directories. A development symlink can miss
+    # the whole update, including the switch to a new versioned QML directory.
+    if not link.is_symlink() or link.resolve() != ROOT:
+        return False
+    if json.loads((link/'manifest.json').read_text())['entryPoints']['service'] == loaded_service:
+        return False
+    metadata = verify_files(ROOT)
+    expected = release_manifest(ROOT, metadata['buildId'])['entryPoints']['service']
+    return expected != loaded_service and link.resolve() == ROOT
 
 
 def build(output, binary=None):
@@ -181,16 +201,23 @@ def build(output, binary=None):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--output', type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--output', type=Path)
+    mode.add_argument('--check', type=Path)
+    mode.add_argument('--check-linked-update', nargs=2, metavar=('LINK', 'LOADED_SERVICE'))
     parser.add_argument('--binary', type=Path)
-    parser.add_argument('--check', type=Path)
     args = parser.parse_args()
+    if args.binary and not args.output:
+        parser.error('--binary requires --output')
     try:
-        if args.check and not args.output and not args.binary:
+        if args.check_linked_update:
+            link, loaded_service = args.check_linked_update
+            # 0 = ready, 2 = not applicable. A partial replacement exits 1 for a retry.
+            if not linked_update_ready(Path(link), loaded_service):
+                parser.exit(2)
+        elif args.check:
             print(json.dumps(verify(args.check.resolve()), indent=2))
-        elif args.output and not args.check:
-            print(build(args.output, args.binary))
         else:
-            parser.error('Use --output DIRECTORY [--binary EXECUTABLE] or --check DIRECTORY')
-    except (ValueError, OSError, subprocess.SubprocessError) as error:
+            print(build(args.output, args.binary))
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
         parser.exit(1, f'Release preparation failed: {error}\n')
